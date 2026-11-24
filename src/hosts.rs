@@ -39,7 +39,6 @@ pub fn parse_hosts_list(json: &str) -> Result<Vec<HostEntry>> {
         .collect())
 }
 
-/// Split `--hosts` into selectors. Empty pieces are ignored; nothing left is an error.
 pub fn split_selectors(raw: &str) -> Result<Vec<String>> {
     let sels: Vec<String> = raw
         .split(',')

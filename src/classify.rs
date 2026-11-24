@@ -10,13 +10,9 @@ use crate::sanitize::{clean_line, truncate_chars};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The command finished with this status (`exit_code` in the JSON).
     Exited(i32),
-    /// `--for` ran out; the command is still running.
     Timeout,
-    /// The block or session went away while we waited (killed from outside).
     Closed,
-    /// Anything else: the connection failed, rex failed, the output was not understood.
     Transport(String),
 }
 
@@ -41,7 +37,6 @@ pub fn is_cap_error(stderr: &str) -> bool {
         && (stderr.contains("maximum of") || stderr.contains("limit reached"))
 }
 
-/// One printable line describing a failed rex call.
 pub fn describe(stderr: &str, code: Option<i32>) -> String {
     let first = stderr.lines().map(str::trim).find(|l| !l.is_empty());
     let text = match (first, code) {

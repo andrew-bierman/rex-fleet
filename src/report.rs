@@ -8,15 +8,14 @@ use std::path::Path;
 use bytesize::ByteSize;
 use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 
-use crate::result::{Counts, HostResult};
+use crate::result::{Counts, ErrorKind, HostResult};
 use crate::sanitize::{clean_line, clean_text, truncate_chars};
 
-/// What will happen to one selected host.
 #[derive(Debug, Clone)]
 pub enum Disposition {
     Run,
-    Unreachable { kind: &'static str, detail: String },
-    Skipped { kind: &'static str, detail: String },
+    Unreachable { kind: ErrorKind, detail: String },
+    Skipped { kind: ErrorKind, detail: String },
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +65,6 @@ fn host_lines(hosts: &[Planned]) -> String {
     out
 }
 
-/// The body shared by the dry run and the confirm screen.
 pub fn render_plan(p: &PlanView) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "command: {}", shell_line(p.argv));
@@ -116,9 +114,9 @@ pub fn render_dry_run(p: &PlanView) -> String {
 }
 
 fn state_cell(r: &HostResult) -> String {
-    match r.error_kind.as_deref() {
-        Some("cap") => "failed (cap)".into(),
-        Some("interrupted") => format!("{} (interrupted)", r.state.as_str()),
+    match r.error_kind {
+        Some(ErrorKind::Cap) => "failed (cap)".into(),
+        Some(ErrorKind::Interrupted) => format!("{} (interrupted)", r.state.as_str()),
         _ => r.state.as_str().into(),
     }
 }
@@ -239,7 +237,7 @@ mod tests {
                 label: "bravo".into(),
                 real: "bravo".into(),
                 disposition: Disposition::Unreachable {
-                    kind: "unreachable",
+                    kind: ErrorKind::Unreachable,
                     detail: "down: not rex".into(),
                 },
             },
@@ -271,7 +269,7 @@ mod tests {
     #[test]
     fn hostile_text_is_neutral_in_the_summary() {
         let mut r = HostResult::new("a\x1b]0;pwn\x07", State::Failed);
-        r.set_error("transport", "bad \x1b[31mred\x1b[0m \x07 end");
+        r.set_error(ErrorKind::Transport, "bad \x1b[31mred\x1b[0m \x07 end");
         r.preview = Some("line1\n\x1b]52;c;ZXZpbA==\x07line2\x01\n".into());
         r.output_ref = Some("out/R/a.txt".into());
         let counts = Counts::of(std::slice::from_ref(&r));
@@ -298,7 +296,7 @@ mod tests {
     #[test]
     fn wide_cells_do_not_blow_up() {
         let mut r = HostResult::new(&"h".repeat(60), State::Failed);
-        r.set_error("transport", "x".repeat(1000));
+        r.set_error(ErrorKind::Transport, "x".repeat(1000));
         let counts = Counts::of(std::slice::from_ref(&r));
         let text = render_summary(&[r], &counts, &PathBuf::from("/s"), "RUN", 0);
         assert!(text.contains("..."));

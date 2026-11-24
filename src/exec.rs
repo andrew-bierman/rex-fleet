@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::classify::{Outcome, classify, describe, is_cap_error};
-use crate::result::{HostResult, State};
+use crate::result::{ErrorKind, HostResult, State};
 use crate::rex::{NewSession, RexClient};
 use crate::store::{SCROLLBACK_WARN_LINES, Store};
 
@@ -52,7 +52,7 @@ pub struct Ctx {
 }
 
 fn interrupted(host: &str, state: State) -> HostResult {
-    HostResult::new(host, state).with_error("interrupted", "interrupted by a signal")
+    HostResult::new(host, state).with_error(ErrorKind::Interrupted, "interrupted by a signal")
 }
 
 /// Kill a session. Exit 3 ("not a valid session ID", OBSERVED) means it is already gone.
@@ -85,24 +85,27 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
         Ok(o) => o,
         Err(e) => {
             res.duration_ms = elapsed();
-            return res.with_error("transport", format!("{e:#}"));
+            return res.with_error(ErrorKind::Transport, format!("{e:#}"));
         }
     };
     if !created.success() {
         res.duration_ms = elapsed();
         return if created.guard_expired {
-            res.with_error("transport", "rex new did not finish in time")
+            res.with_error(ErrorKind::Transport, "rex new did not finish in time")
         } else if is_cap_error(&created.stderr) {
-            res.with_error("cap", describe(&created.stderr, created.code))
+            res.with_error(ErrorKind::Cap, describe(&created.stderr, created.code))
         } else {
-            res.with_error("transport", describe(&created.stderr, created.code))
+            res.with_error(
+                ErrorKind::Transport,
+                describe(&created.stderr, created.code),
+            )
         };
     }
     let session = match NewSession::parse(&created.stdout_text()) {
         Ok(s) => s,
         Err(e) => {
             res.duration_ms = elapsed();
-            return res.with_error("protocol", format!("{e:#}"));
+            return res.with_error(ErrorKind::Protocol, format!("{e:#}"));
         }
     };
     ctx.registry.add(&session.session_id, host);
@@ -110,12 +113,12 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
     let Some(block) = session.block_id().map(String::from) else {
         res.duration_ms = elapsed();
         res.killed = kill_session(ctx, host, &session.session_id).await.is_ok();
-        return res.with_error("protocol", "rex new returned no block id");
+        return res.with_error(ErrorKind::Protocol, "rex new returned no block id");
     };
     res.block = Some(block.clone());
     if ctx.cancel.is_cancelled() {
         res.duration_ms = elapsed();
-        return res.with_error("interrupted", "interrupted by a signal");
+        return res.with_error(ErrorKind::Interrupted, "interrupted by a signal");
     }
 
     let waited = tokio::select! {
@@ -125,7 +128,7 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
     };
     res.duration_ms = elapsed();
     let Some(waited) = waited else {
-        return res.with_error("interrupted", "interrupted by a signal");
+        return res.with_error(ErrorKind::Interrupted, "interrupted by a signal");
     };
     let outcome = match waited {
         Ok(o) if o.guard_expired => Outcome::Timeout,
@@ -146,15 +149,18 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
         Outcome::Timeout => {
             res.state = State::Timeout;
             res = res.with_error(
-                "timeout",
+                ErrorKind::Timeout,
                 format!("no exit within {}s", ctx.timeout.as_secs().max(1)),
             );
             capture = true;
         }
         Outcome::Closed => {
-            res = res.with_error("closed", "the block was closed from outside while waiting")
+            res = res.with_error(
+                ErrorKind::Closed,
+                "the block was closed from outside while waiting",
+            )
         }
-        Outcome::Transport(m) => res = res.with_error("transport", m),
+        Outcome::Transport(m) => res = res.with_error(ErrorKind::Transport, m),
     }
     if capture {
         capture_output(ctx, host, &session.session_id, &block, &mut res).await;
@@ -179,7 +185,7 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
 }
 
 async fn capture_output(ctx: &Ctx, host: &str, session: &str, block: &str, res: &mut HostResult) {
-    let note = |res: &mut HostResult, kind: &str, msg: String| {
+    let note = |res: &mut HostResult, kind: ErrorKind, msg: String| {
         if res.error.is_none() {
             res.set_error(kind, msg);
         }
@@ -195,23 +201,28 @@ async fn capture_output(ctx: &Ctx, host: &str, session: &str, block: &str, res: 
             res.output_bytes = text.len() as u64;
             match ctx.store.write_output(&ctx.run_id, host, &text) {
                 Ok(rel) => res.output_ref = Some(rel),
-                Err(e) => note(res, "store", format!("could not save output: {e:#}")),
+                Err(e) => note(
+                    res,
+                    ErrorKind::Store,
+                    format!("could not save output: {e:#}"),
+                ),
             }
             res.preview = Some(text);
         }
-        Ok(o) if o.guard_expired => {
-            note(res, "capture", "rex capture did not finish in time".into())
-        }
+        Ok(o) if o.guard_expired => note(
+            res,
+            ErrorKind::Capture,
+            "rex capture did not finish in time".into(),
+        ),
         Ok(o) => note(
             res,
-            "capture",
+            ErrorKind::Capture,
             format!("capture failed: {}", describe(&o.stderr, o.code)),
         ),
-        Err(e) => note(res, "capture", format!("capture failed: {e:#}")),
+        Err(e) => note(res, ErrorKind::Capture, format!("capture failed: {e:#}")),
     }
 }
 
-/// Kill every session still owed, with bounded concurrency. Returns the sessions killed.
 pub async fn cleanup(ctx: &Arc<Ctx>, parallel: usize) -> Vec<String> {
     let sem = Arc::new(Semaphore::new(parallel.max(1)));
     let mut set = JoinSet::new();
@@ -262,7 +273,7 @@ pub async fn fan_out(
             Err(e) => {
                 let host = names.get(&e.id()).cloned().unwrap_or_default();
                 HostResult::new(&host, State::Failed)
-                    .with_error("internal", format!("host task failed: {e}"))
+                    .with_error(ErrorKind::Internal, format!("host task failed: {e}"))
             }
         };
         if res.interrupted() {

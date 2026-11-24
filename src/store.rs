@@ -25,7 +25,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// `$REX_FLEET_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/rex-fleet/`.
     pub fn default_dir() -> Result<PathBuf> {
         if let Some(dir) = std::env::var_os("REX_FLEET_DIR").filter(|d| !d.is_empty()) {
             return Ok(PathBuf::from(dir));
@@ -46,7 +45,6 @@ impl Store {
         &self.root
     }
 
-    /// The day file for an event at `ts_ms`, by local date.
     pub fn day_file(&self, ts_ms: u64) -> PathBuf {
         let date = Local
             .timestamp_millis_opt(i64::try_from(ts_ms).unwrap_or(0))
@@ -56,7 +54,6 @@ impl Store {
         self.root.join("runs").join(format!("{date}.jsonl"))
     }
 
-    /// Append one record as one line with one `write`.
     pub fn append<T: Serialize>(&self, ts_ms: u64, record: &T) -> Result<()> {
         let mut value = serde_json::to_value(record)?;
         fit_to_limit(&mut value, MAX_LINE_BYTES - 1)?;
@@ -122,7 +119,6 @@ fn mkdir_private(path: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", path.display()))
 }
 
-/// Captured bytes as text. When the front was cut off, drop the partial character it left.
 pub fn tail_text(bytes: &[u8], truncated: bool) -> String {
     let mut start = 0;
     if truncated {
@@ -176,7 +172,6 @@ mod tests {
         let day = 86_400_000u64;
         let t0 = 1_795_499_300_000u64;
         assert_ne!(store.day_file(t0), store.day_file(t0 + 2 * day));
-        assert_eq!(store.day_file(t0), store.day_file(t0));
         let name = store
             .day_file(t0)
             .file_name()

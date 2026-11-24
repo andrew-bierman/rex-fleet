@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -362,8 +362,4 @@ impl Drop for Lab {
         self.servers.clear();
         let _ = fs::remove_dir_all(&self.root);
     }
-}
-
-pub fn exists(p: &Path) -> bool {
-    p.exists()
 }
