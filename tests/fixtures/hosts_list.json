@@ -1,4 +1,5 @@
 {
+  "_note": "INVENTED host rows: only the wrapper (home, hosts, warnings) was seen, in the CLI's output for an empty list (hosts_list_empty.json). The per-host fields id, label and endpoints follow `rex api describe hosts.list`; future_field is made up to check that unknown fields are ignored.",
   "home": {"label": "", "endpoint": "unix:///run/user/1000/rex/server.sock", "this_machine": true, "reached": true},
   "hosts": [
     {"id": "host:1", "label": "alpha", "endpoints": ["alpha.example.ts.net"], "future_field": 1},
