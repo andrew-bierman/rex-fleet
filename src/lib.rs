@@ -3,3 +3,5 @@
 pub mod sanitize;
 pub mod classify;
 pub mod result;
+pub mod hosts;
+pub mod safety;

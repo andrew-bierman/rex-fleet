@@ -1,0 +1,27 @@
+{
+  "_note": "INVENTED shape: the per-host fields of `rex hosts check --json` were never observed (no hosts on the machine that wrote this). Replace with real output after the manual trial.",
+  "hosts": [
+    {
+      "label": "alpha",
+      "status": "reachable",
+      "endpoint": "alpha.example.ts.net"
+    },
+    {
+      "label": "bravo",
+      "status": "not reachable from here",
+      "detail": "no route to host"
+    },
+    {
+      "label": "charlie",
+      "status": "down",
+      "detail": "connection answered, not a Rex server"
+    },
+    {
+      "label": "delta",
+      "status": "sleeping"
+    },
+    {
+      "label": "echo"
+    }
+  ]
+}
