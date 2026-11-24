@@ -1,0 +1,306 @@
+//! Everything printed for people: the confirm screen, the dry-run plan, the summary.
+//! All text from outside (labels, errors, output) is sanitised before it gets here
+//! or inside here; nothing raw reaches the terminal.
+
+use std::fmt::Write;
+use std::path::Path;
+
+use bytesize::ByteSize;
+use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
+
+use crate::result::{Counts, HostResult};
+use crate::sanitize::{clean_line, clean_text, truncate_chars};
+
+/// What will happen to one selected host.
+#[derive(Debug, Clone)]
+pub enum Disposition {
+    Run,
+    Unreachable { kind: &'static str, detail: String },
+    Skipped { kind: &'static str, detail: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct Planned {
+    /// A printable label; for an invalid one this is a stand-in, not the real value.
+    pub label: String,
+    /// The label as Rex gave it. Only used for a host that will run (it is validated then).
+    pub real: String,
+    pub disposition: Disposition,
+}
+
+pub struct PlanView<'a> {
+    pub argv: &'a [String],
+    pub wrapped: bool,
+    pub rex_version: Option<String>,
+    pub timeout_s: u64,
+    pub check_timeout_s: u64,
+    pub parallel: usize,
+    pub max_output: u64,
+    pub keep_panes: bool,
+    pub hosts: &'a [Planned],
+    pub secret_hits: &'a [String],
+}
+
+pub fn shell_line(argv: &[String]) -> String {
+    let joined =
+        shlex::try_join(argv.iter().map(String::as_str)).unwrap_or_else(|_| argv.join(" "));
+    clean_line(&joined)
+}
+
+fn host_lines(hosts: &[Planned]) -> String {
+    let mut out = String::new();
+    for h in hosts {
+        let (what, why) = match &h.disposition {
+            Disposition::Run => ("will run", String::new()),
+            Disposition::Unreachable { detail, .. } => (
+                "unreachable",
+                format!("  ({})", truncate_chars(&clean_line(detail), 100)),
+            ),
+            Disposition::Skipped { detail, .. } => (
+                "skipped",
+                format!("  ({})", truncate_chars(&clean_line(detail), 100)),
+            ),
+        };
+        let _ = writeln!(out, "  {:<24} {what}{why}", clean_line(&h.label));
+    }
+    out
+}
+
+/// The body shared by the dry run and the confirm screen.
+pub fn render_plan(p: &PlanView) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "command: {}", shell_line(p.argv));
+    if p.wrapped {
+        let _ = writeln!(
+            out,
+            "         (one script string, wrapped as bash -c; rex runs commands without a shell)"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "rex:     {}",
+        p.rex_version
+            .as_deref()
+            .map_or("version unknown".into(), clean_line)
+    );
+    let _ = writeln!(
+        out,
+        "limits:  command timeout {}s, check timeout {}s, parallel {}, output cap {}, keep panes {}",
+        p.timeout_s,
+        p.check_timeout_s,
+        p.parallel,
+        ByteSize(p.max_output),
+        if p.keep_panes { "yes" } else { "no" }
+    );
+    for hit in p.secret_hits {
+        let _ = writeln!(
+            out,
+            "WARNING: {hit}. Arguments are visible in `ps` on the host and are saved in run records."
+        );
+    }
+    let run = p
+        .hosts
+        .iter()
+        .filter(|h| matches!(h.disposition, Disposition::Run))
+        .count();
+    let _ = writeln!(out, "hosts ({} selected, {run} will run):", p.hosts.len());
+    out.push_str(&host_lines(p.hosts));
+    out
+}
+
+pub fn render_dry_run(p: &PlanView) -> String {
+    format!(
+        "DRY RUN: nothing was executed and nothing was written.\n{}",
+        render_plan(p)
+    )
+}
+
+fn state_cell(r: &HostResult) -> String {
+    match r.error_kind.as_deref() {
+        Some("cap") => "failed (cap)".into(),
+        Some("interrupted") => format!("{} (interrupted)", r.state.as_str()),
+        _ => r.state.as_str().into(),
+    }
+}
+
+pub fn render_summary(
+    results: &[HostResult],
+    counts: &Counts,
+    state_dir: &Path,
+    run_id: &str,
+    tail_lines: usize,
+) -> String {
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL_CONDENSED)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(["HOST", "STATE", "EXIT", "TIME", "OUTPUT", "NOTE"]);
+    for r in results {
+        let output = if r.output_bytes == 0 {
+            "-".to_string()
+        } else {
+            format!(
+                "{}{}",
+                ByteSize(r.output_bytes),
+                if r.truncated { " (tail)" } else { "" }
+            )
+        };
+        let mut note = r.error.clone().unwrap_or_default();
+        if let Some(k) = &r.kill_error {
+            note = format!("{note} [kill failed: {k}]");
+        }
+        if r.scrollback_possibly_dropped {
+            note = format!("{note} [scrollback may have dropped early lines]");
+        }
+        table.add_row(vec![
+            Cell::new(clean_line(&r.host)),
+            Cell::new(state_cell(r)),
+            Cell::new(r.exit_code.map_or("-".into(), |c| c.to_string())),
+            Cell::new(if r.duration_ms == 0 {
+                "-".into()
+            } else {
+                format!("{:.1}s", r.duration_ms as f64 / 1000.0)
+            }),
+            Cell::new(output),
+            Cell::new(truncate_chars(&clean_line(note.trim()), 90)),
+        ]);
+    }
+    let mut out = format!("{table}\n");
+    let _ = writeln!(
+        out,
+        "ok {}  failed {}  unreachable {}  timeout {}  skipped {}",
+        counts.ok, counts.failed, counts.unreachable, counts.timeout, counts.skipped
+    );
+    let _ = writeln!(
+        out,
+        "run {run_id}; records and output in {}",
+        clean_line(&state_dir.display().to_string())
+    );
+    let kept: Vec<_> = results
+        .iter()
+        .filter(|r| r.session.is_some() && !r.killed)
+        .collect();
+    if !kept.is_empty() {
+        let _ = writeln!(
+            out,
+            "sessions left running or kept (kill them with `rex -S HOST kill SESSION`):"
+        );
+        for r in kept {
+            let _ = writeln!(
+                out,
+                "  {}  {}",
+                clean_line(&r.host),
+                clean_line(r.session.as_deref().unwrap_or(""))
+            );
+        }
+    }
+    if tail_lines > 0 {
+        for r in results.iter().filter(|r| r.preview.is_some()) {
+            let text = clean_text(r.preview.as_deref().unwrap_or(""));
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(tail_lines);
+            let _ = writeln!(out, "\n--- {} ({}) ---", clean_line(&r.host), state_cell(r));
+            if from > 0 {
+                let _ = writeln!(
+                    out,
+                    "... {from} earlier lines in {}",
+                    r.output_ref
+                        .as_deref()
+                        .map_or("the output file".into(), clean_line)
+                );
+            }
+            for l in &lines[from..] {
+                let _ = writeln!(out, "{}", truncate_chars(l, 300));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::result::State;
+    use std::path::PathBuf;
+
+    fn s(a: &[&str]) -> Vec<String> {
+        a.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn plan_lists_hosts_command_and_limits() {
+        let hosts = vec![
+            Planned {
+                label: "alpha".into(),
+                real: "alpha".into(),
+                disposition: Disposition::Run,
+            },
+            Planned {
+                label: "bravo".into(),
+                real: "bravo".into(),
+                disposition: Disposition::Unreachable {
+                    kind: "unreachable",
+                    detail: "down: not rex".into(),
+                },
+            },
+        ];
+        let argv = s(&["bash", "-c", "echo a; false"]);
+        let text = render_dry_run(&PlanView {
+            argv: &argv,
+            wrapped: false,
+            rex_version: Some("0.1.0-preview.22 (api 19)".into()),
+            timeout_s: 60,
+            check_timeout_s: 5,
+            parallel: 8,
+            max_output: 1 << 20,
+            keep_panes: false,
+            hosts: &hosts,
+            secret_hits: &[],
+        });
+        assert!(text.contains("nothing was executed"));
+        assert!(text.contains("bash -c 'echo a; false'"));
+        assert!(text.contains("alpha") && text.contains("will run"));
+        assert!(
+            text.contains("bravo")
+                && text.contains("unreachable")
+                && text.contains("down: not rex")
+        );
+        assert!(text.contains("2 selected, 1 will run"));
+    }
+
+    #[test]
+    fn hostile_text_is_neutral_in_the_summary() {
+        let mut r = HostResult::new("a\x1b]0;pwn\x07", State::Failed);
+        r.set_error("transport", "bad \x1b[31mred\x1b[0m \x07 end");
+        r.preview = Some("line1\n\x1b]52;c;ZXZpbA==\x07line2\x01\n".into());
+        r.output_ref = Some("out/R/a.txt".into());
+        let counts = Counts::of(std::slice::from_ref(&r));
+        let text = render_summary(&[r], &counts, &PathBuf::from("/s"), "RUN", 5);
+        assert!(
+            !text.contains('\x1b') && !text.contains('\x07') && !text.contains('\x01'),
+            "{text:?}"
+        );
+        assert!(text.contains("line2\\x01"));
+    }
+
+    #[test]
+    fn summary_tail_keeps_the_last_lines_and_points_at_the_file() {
+        let mut r = HostResult::new("a", State::Ok);
+        r.preview = Some((1..=20).map(|i| format!("l{i}\n")).collect());
+        r.output_ref = Some("out/R/a.txt".into());
+        r.output_bytes = 60;
+        let counts = Counts::of(std::slice::from_ref(&r));
+        let text = render_summary(&[r], &counts, &PathBuf::from("/s"), "RUN", 3);
+        assert!(text.contains("l20") && text.contains("l18") && !text.contains("l17\n"));
+        assert!(text.contains("17 earlier lines in out/R/a.txt"));
+    }
+
+    #[test]
+    fn wide_cells_do_not_blow_up() {
+        let mut r = HostResult::new(&"h".repeat(60), State::Failed);
+        r.set_error("transport", "x".repeat(1000));
+        let counts = Counts::of(std::slice::from_ref(&r));
+        let text = render_summary(&[r], &counts, &PathBuf::from("/s"), "RUN", 0);
+        assert!(text.contains("..."));
+    }
+}
