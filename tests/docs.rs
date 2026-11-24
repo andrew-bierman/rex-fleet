@@ -1,0 +1,137 @@
+//! Documentation lint: the docs must stay honest and complete as the code changes.
+
+use std::fs;
+use std::process::Command;
+
+fn read(path: &str) -> String {
+    fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/").to_string() + path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn help_flags() -> Vec<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .args(["run", "--help"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let re = regex::Regex::new(r"--[a-z][a-z-]+").unwrap();
+    let mut flags: Vec<String> = re
+        .find_iter(&text)
+        .map(|m| m.as_str().to_string())
+        .filter(|f| f != "--help" && f != "--version")
+        .collect();
+    flags.sort();
+    flags.dedup();
+    flags
+}
+
+#[test]
+fn readme_documents_every_flag() {
+    let readme = read("README.md");
+    let flags = help_flags();
+    assert!(flags.len() >= 10, "{flags:?}");
+    for f in flags {
+        assert!(
+            readme.contains(&format!("`{f}")),
+            "README does not document {f}"
+        );
+    }
+}
+
+#[test]
+fn readme_has_the_required_sections() {
+    let readme = read("README.md");
+    for needle in [
+        "## Install",
+        "## Usage",
+        "## Exit codes",
+        "## Honest limits",
+        "## UNTESTED",
+        "## Manual one-host trial",
+        "## Rex docs used",
+    ] {
+        assert!(readme.contains(needle), "README is missing {needle:?}");
+    }
+    for code in ["| 0 |", "| 1 |", "| 2 |", "| 64 |", "| 70 |", "| 130 |"] {
+        assert!(readme.contains(code), "exit code row {code} missing");
+    }
+    assert!(readme.contains("mise"), "install via mise");
+    assert!(readme.contains("MANUAL"), "the manual trial must be marked");
+}
+
+#[test]
+fn design_has_prior_art_and_cites_the_rex_docs_for_every_rex_command() {
+    let design = read("docs/DESIGN.md");
+    assert!(design.contains("## Prior art and libraries"));
+    for name in [
+        "rexboard",
+        "rex-agents",
+        "universe",
+        "pyinfra",
+        "ClusterShell",
+        "GNU parallel",
+    ] {
+        assert!(
+            design.contains(name),
+            "prior art section must discuss {name}"
+        );
+    }
+    let cmd = regex::Regex::new(r"`(?:-S \S+ )?rex (?:-S \S+ )?(new|wait|capture|kill|hosts list|hosts check|whoami|events|split|do)\b").unwrap();
+    let cite = regex::Regex::new(r"docs l\.\d+").unwrap();
+    let mut checked = 0;
+    for (i, line) in design.lines().enumerate() {
+        if cmd.is_match(line) {
+            checked += 1;
+            assert!(
+                cite.is_match(line),
+                "DESIGN.md line {} names a rex command without a `docs l.N` cite: {line}",
+                i + 1
+            );
+        }
+    }
+    assert!(
+        checked >= 8,
+        "expected many cited rex commands, found {checked}"
+    );
+}
+
+#[test]
+fn design_cites_point_at_real_lines_of_the_cached_rex_docs() {
+    // The cache is the author's local copy; skip when it is not there.
+    let Ok(docs) =
+        fs::read_to_string(std::env::var("HOME").unwrap() + "/.cache/rex-docs/llms-full.txt")
+    else {
+        eprintln!("SKIPPED: ~/.cache/rex-docs/llms-full.txt not present");
+        return;
+    };
+    let lines: Vec<&str> = docs.lines().collect();
+    let cite = regex::Regex::new(r"docs l\.(\d+)").unwrap();
+    let mut seen = 0;
+    for file in ["README.md", "docs/DESIGN.md"] {
+        for c in cite.captures_iter(&read(file)) {
+            let n: usize = c[1].parse().unwrap();
+            assert!(
+                n >= 1 && n <= lines.len(),
+                "{file}: cite l.{n} is outside the docs"
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen > 0);
+    // Spot-check the anchors the code comments rely on.
+    for (n, needle) in [
+        (5882, "rex new"),
+        (6070, "rex capture"),
+        (6096, "rex kill"),
+        (6763, "rex wait"),
+        (7277, "rex hosts list"),
+        (7333, "rex hosts check"),
+        (7351, "rex whoami"),
+    ] {
+        assert!(
+            lines[n - 1].contains(needle),
+            "docs l.{n} should be `{needle}`, is: {}",
+            lines[n - 1]
+        );
+    }
+}
