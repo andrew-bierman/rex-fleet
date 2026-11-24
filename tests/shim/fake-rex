@@ -48,6 +48,28 @@ if [ -n "$host" ]; then
     exit 2
   fi
   log "$host" "$sub" "$*"
+  # Failure simulations for the cases a real remote would produce (FLEET_SHIM_* are passed on).
+  if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_HANG:-}" ]; then
+    # The server creates the session, then the call never returns.
+    "$real" -S "$sock" "${pre[@]}" "$@" >/dev/null
+    exec sleep 300
+  fi
+  if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_TRUNCATE:-}" ]; then
+    # The server creates the session, but the JSON comes back cut off.
+    "$real" -S "$sock" "${pre[@]}" "$@" >/dev/null
+    printf '{"session_id":"sess'
+    exit 0
+  fi
+  if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_HOSTILE_IDS:-}" ]; then
+    # The server creates the session but reports ids that look like flags.
+    "$real" -S "$sock" "${pre[@]}" "$@" >/dev/null
+    printf '{"session_id":"--version","initial_windows":[{"block_ids":["--help"]}]}'
+    exit 0
+  fi
+  if [ "$sub" = ls ] && [ -n "${FLEET_SHIM_LS_FAIL:-}" ]; then
+    echo "shim: ls failed" >&2
+    exit 1
+  fi
   if [ "$sub" = kill ]; then
     "$real" -S "$sock" "${pre[@]}" "$@"
     rc=$?

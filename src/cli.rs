@@ -6,10 +6,10 @@ const AFTER_HELP: &str = "\
 EXIT CODES:
   0    every host that ran finished ok
   1    at least one host failed (the command exited nonzero, or a transport error)
-  2    at least one host was unreachable or timed out (wins over 1)
+  2    at least one host was unreachable, timed out or was skipped (wins over 1)
   64   usage or safety refusal; nothing ran
   70   internal error
-  130  interrupted by SIGINT or SIGTERM (sessions were cleaned up)
+  130  interrupted by SIGINT, SIGTERM or SIGHUP (sessions were cleaned up)
 
 ENVIRONMENT:
   FLEET_REX_BIN     the rex binary to run (default: rex)
@@ -70,6 +70,10 @@ pub struct RunArgs {
     /// Do not ask for confirmation (required when stdin is not a terminal)
     #[arg(short = 'y', long)]
     pub yes: bool,
+
+    /// Run even though the command looks like it carries a secret (flagged arguments are redacted in records)
+    #[arg(long)]
+    pub allow_secret_args: bool,
 
     /// The command, after `--`. One string with spaces runs as `bash -c`; several arguments run as given
     #[arg(last = true, value_name = "COMMAND")]

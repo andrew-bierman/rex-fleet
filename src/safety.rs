@@ -52,26 +52,50 @@ static BEARER: LazyLock<Regex> =
 static LONG_BLOB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+=_-]{32,}$").expect("static regex"));
 
-/// Reasons the command looks like it carries a secret. A heuristic, not a guarantee:
-/// argv is visible in `ps` on the target and is written to run records.
-pub fn secret_hits(argv: &[String]) -> Vec<String> {
+/// Arguments that look like they carry a secret, with the reason for each. A heuristic, not
+/// a guarantee: argv is visible in `ps` on the target and, unless redacted, in run records.
+pub fn secret_args(argv: &[String]) -> Vec<(usize, String)> {
     let mut hits = Vec::new();
     for (i, arg) in argv.iter().enumerate() {
         let n = i + 1;
-        if SECRET_ASSIGN.is_match(arg) {
-            hits.push(format!("argument {n} looks like KEY=value for a secret"));
+        let why = if SECRET_ASSIGN.is_match(arg) {
+            format!("argument {n} looks like KEY=value for a secret")
         } else if SECRET_FLAG.is_match(arg) {
-            hits.push(format!("argument {n} is a secret-looking flag"));
+            format!("argument {n} is a secret-looking flag")
         } else if BEARER.is_match(arg) {
-            hits.push(format!("argument {n} contains a bearer token"));
+            format!("argument {n} contains a bearer token")
         } else if LONG_BLOB.is_match(arg)
             && arg.chars().any(|c| c.is_ascii_digit())
             && arg.chars().any(|c| c.is_ascii_alphabetic())
         {
-            hits.push(format!("argument {n} is a long token-like string"));
-        }
+            format!("argument {n} is a long token-like string")
+        } else {
+            continue;
+        };
+        hits.push((i, why));
     }
     hits
+}
+
+pub fn secret_hits(argv: &[String]) -> Vec<String> {
+    secret_args(argv).into_iter().map(|(_, why)| why).collect()
+}
+
+pub const REDACTED: &str = "<redacted>";
+
+/// `argv` with every flagged argument, and the value after a secret-looking flag, replaced.
+pub fn redact(argv: &[String]) -> Vec<String> {
+    let flagged = secret_args(argv);
+    let mut out = argv.to_vec();
+    for (i, _) in &flagged {
+        out[*i] = REDACTED.into();
+        if SECRET_FLAG.is_match(&argv[*i])
+            && let Some(next) = out.get_mut(i + 1)
+        {
+            *next = REDACTED.into();
+        }
+    }
+    out
 }
 
 pub fn ask_yes_no(prompt: &str) -> bool {
@@ -136,6 +160,19 @@ mod tests {
         ] {
             assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn redaction_hides_flagged_arguments_and_the_value_after_a_secret_flag() {
+        let out = redact(&v(&[
+            "echo",
+            "TOKEN=supersecret123",
+            "--password",
+            "hunter2",
+            "ok",
+        ]));
+        assert_eq!(out, ["echo", REDACTED, REDACTED, REDACTED, "ok"]);
+        assert_eq!(redact(&v(&["uptime"])), ["uptime"]);
     }
 
     #[test]

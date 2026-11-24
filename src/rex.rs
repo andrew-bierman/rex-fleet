@@ -70,13 +70,39 @@ pub struct InitialWindow {
     pub block_ids: Vec<String>,
 }
 
+/// `session:` or `block:` followed by a uuid-like tail (OBSERVED: `session:01a20c40-7a59-...`).
+/// Ids come from a remote machine and are placed in later argv, so anything else is refused.
+fn valid_id(id: &str, prefix: &str) -> bool {
+    id.len() <= 80
+        && id
+            .strip_prefix(prefix)
+            .is_some_and(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
+pub fn valid_session_id(id: &str) -> bool {
+    valid_id(id, "session:")
+}
+
+pub fn valid_block_id(id: &str) -> bool {
+    valid_id(id, "block:")
+}
+
 impl NewSession {
-    /// Parse `rex new --json` (l.5882). Unknown fields are ignored.
+    /// Parse `rex new --json` (l.5882). Unknown fields are ignored. Ids that do not have the
+    /// observed shape are a protocol error: they would otherwise reach later `rex` argv.
     pub fn parse(stdout: &str) -> Result<NewSession> {
         let parsed: NewSession =
             serde_json::from_str(stdout.trim()).context("rex new --json was not understood")?;
         if parsed.session_id.is_empty() {
             bail!("rex new --json had no session_id");
+        }
+        if !valid_session_id(&parsed.session_id) {
+            bail!("rex new --json returned a session id of an unexpected shape");
+        }
+        if let Some(b) = parsed.block_id()
+            && !valid_block_id(b)
+        {
+            bail!("rex new --json returned a block id of an unexpected shape");
         }
         Ok(parsed)
     }
@@ -86,6 +112,20 @@ impl NewSession {
             .and_then(|w| w.block_ids.first())
             .map(String::as_str)
     }
+}
+
+/// Sessions in `rex ls --json` output whose label is `label`. `None` if it cannot be read.
+pub fn sessions_with_label(json: &str, label: &str) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let list = v.get("sessions")?.as_array()?;
+    Some(
+        list.iter()
+            .filter(|s| s.get("label").and_then(|l| l.as_str()) == Some(label))
+            .filter_map(|s| s.get("session_id")?.as_str())
+            .filter(|id| valid_session_id(id))
+            .map(String::from)
+            .collect(),
+    )
 }
 
 /// Rex takes durations like `60s`; whole seconds, at least one.
@@ -116,11 +156,15 @@ impl RexClient {
         Ok(argv)
     }
 
+    /// `--` ends flag parsing, so an id can never be read as a flag (the id is validated too).
     fn kill_argv(&self, host: &str, session: &str) -> Result<Vec<String>> {
+        if !valid_session_id(session) {
+            bail!("refusing to pass an unexpected session id to rex");
+        }
         Self::argv(
             Some(host),
             self.call_timeout,
-            &["kill".into(), session.into()],
+            &["kill".into(), "--".into(), session.into()],
         )
     }
 
@@ -249,14 +293,17 @@ impl RexClient {
         block: &str,
         limit: Duration,
     ) -> Result<Output> {
+        if !valid_session_id(session) || !valid_block_id(block) {
+            bail!("refusing to pass unexpected ids to rex");
+        }
         let sub = vec![
             "wait".into(),
-            "-s".into(),
-            session.into(),
-            block.into(),
+            format!("--session={session}"),
             "--for".into(),
             rex_duration(limit),
             "--json".into(),
+            "--".into(),
+            block.into(),
         ];
         let timeout = limit + Duration::from_secs(2);
         let argv = Self::argv(Some(host), timeout, &sub)?;
@@ -273,7 +320,16 @@ impl RexClient {
         block: &str,
         cap: usize,
     ) -> Result<Output> {
-        let sub = strings(&["capture", "-s", session, "-b", block, "--trim", "--unwrap"]);
+        if !valid_session_id(session) || !valid_block_id(block) {
+            bail!("refusing to pass unexpected ids to rex");
+        }
+        let sub = vec![
+            "capture".into(),
+            format!("--session={session}"),
+            format!("--block={block}"),
+            "--trim".into(),
+            "--unwrap".into(),
+        ];
         let argv = Self::argv(Some(host), self.call_timeout, &sub)?;
         self.exec(argv, cap, self.call_timeout + Duration::from_secs(5))
             .await
@@ -281,7 +337,20 @@ impl RexClient {
 
     /// `rex -S H kill S` (l.6096). Exit 3 means the id is not (or no longer) a session (OBSERVED).
     pub async fn kill(&self, host: &str, session: &str) -> Result<Output> {
-        self.call(Some(host), self.call_timeout, strings(&["kill", session]))
+        let argv = self.kill_argv(host, session)?;
+        self.exec(
+            argv,
+            1024 * 1024,
+            self.call_timeout + Duration::from_secs(5),
+        )
+        .await
+    }
+
+    /// `rex -S H ls --json` (docs l.5895; OBSERVED shape
+    /// `{"sessions":[{"session_id","label"}]}`). Read-only. Used to find sessions a failed
+    /// `new` may have left behind.
+    pub async fn sessions(&self, host: &str) -> Result<Output> {
+        self.call(Some(host), self.call_timeout, strings(&["ls", "--json"]))
             .await
     }
 }
@@ -357,7 +426,7 @@ mod tests {
         let argv = RexClient::argv(
             Some("studio"),
             Duration::from_secs(10),
-            &strings(&["kill", "session:abc"]),
+            &strings(&["kill", "--", "session:abc"]),
         )
         .unwrap();
         assert_eq!(
@@ -369,6 +438,7 @@ mod tests {
                 "10s",
                 "--autostart=false",
                 "kill",
+                "--",
                 "session:abc"
             ]
         );
@@ -432,11 +502,54 @@ mod tests {
         assert!(NewSession::parse("{}").is_err());
         assert!(NewSession::parse("nope").is_err());
         assert_eq!(
-            NewSession::parse(r#"{"session_id":"s"}"#)
+            NewSession::parse(r#"{"session_id":"session:5"}"#)
                 .unwrap()
                 .block_id(),
             None
         );
+    }
+
+    #[test]
+    fn ids_from_a_remote_must_have_the_observed_shape() {
+        for bad in [
+            "--version",
+            "-s",
+            "session:",
+            "session:--help",
+            "block:1",
+            "session:a b",
+            "",
+        ] {
+            assert!(!valid_session_id(bad), "{bad:?}");
+        }
+        assert!(valid_session_id(
+            "session:01a20c40-7a59-7cfb-bbcc-712b3ed9a32c"
+        ));
+        assert!(valid_block_id("block:01a20c40-7a5a-7060-a993-d7722c4b3096"));
+        let hostile = r#"{"session_id":"--version","initial_windows":[{"block_ids":["--help"]}]}"#;
+        assert!(NewSession::parse(hostile).is_err());
+        let hostile_block =
+            r#"{"session_id":"session:1","initial_windows":[{"block_ids":["--help"]}]}"#;
+        assert!(NewSession::parse(hostile_block).is_err());
+    }
+
+    #[test]
+    fn kill_wait_capture_argv_end_flags_before_ids() {
+        let rex = RexClient::new(PathBuf::from("rex"), Duration::from_secs(1));
+        let k = rex.kill_argv("h", "session:1").unwrap();
+        assert_eq!(&k[k.len() - 3..], ["kill", "--", "session:1"]);
+        assert!(rex.kill_argv("h", "--version").is_err());
+    }
+
+    #[test]
+    fn sessions_are_picked_by_label_and_validated() {
+        let json = r#"{"sessions":[{"session_id":"session:a1","label":"mine"},{"session_id":"session:b2","label":"other"},{"session_id":"--x","label":"mine"}]}"#;
+        assert_eq!(
+            sessions_with_label(json, "mine"),
+            Some(vec!["session:a1".to_string()])
+        );
+        assert_eq!(sessions_with_label("nope", "mine"), None);
+        assert_eq!(sessions_with_label("{}", "mine"), None);
     }
 
     #[tokio::test]

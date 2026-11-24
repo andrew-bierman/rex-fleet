@@ -32,6 +32,7 @@ pub enum ErrorKind {
     CheckFailed,
     NotChecked,
     InvalidLabel,
+    DuplicateLabel,
     Transport,
     Protocol,
     Cap,
@@ -59,6 +60,10 @@ pub struct HostResult {
     pub block: Option<String>,
     pub killed: bool,
     pub kill_error: Option<String>,
+    /// Sessions found by label and killed after a `new` that did not return cleanly.
+    pub orphans_killed: Vec<String>,
+    /// Set when a session this host may hold could not be ruled out or removed.
+    pub orphan_warning: Option<String>,
     /// The captured output tail, for the terminal preview. Not stored in records.
     pub preview: Option<String>,
 }
@@ -80,6 +85,8 @@ impl HostResult {
             block: None,
             killed: false,
             kill_error: None,
+            orphans_killed: Vec::new(),
+            orphan_warning: None,
             preview: None,
         }
     }
@@ -126,15 +133,13 @@ impl Counts {
         c
     }
 
-    /// 0 all ok, 1 any failed, 2 any unreachable or timeout (2 wins), 64 when nothing
-    /// ran because every host was skipped. 130 for an interrupted run is applied by the caller.
+    /// 0 all ok, 1 any failed, 2 any unreachable, timeout or skipped (2 wins): a selected
+    /// host that never ran is not success. 130 for an interrupted run is applied by the caller.
     pub fn exit_code(&self) -> i32 {
-        if self.unreachable + self.timeout > 0 {
+        if self.unreachable + self.timeout + self.skipped > 0 {
             2
         } else if self.failed > 0 {
             1
-        } else if self.ok == 0 && self.skipped > 0 {
-            64
         } else {
             0
         }
@@ -162,9 +167,9 @@ mod tests {
         assert_eq!(counts(2, 0, 1, 0, 0).exit_code(), 2);
         assert_eq!(counts(2, 0, 0, 1, 0).exit_code(), 2);
         assert_eq!(counts(0, 1, 0, 1, 0).exit_code(), 2);
-        assert_eq!(counts(0, 0, 0, 0, 2).exit_code(), 64);
-        assert_eq!(counts(1, 0, 0, 0, 1).exit_code(), 0);
-        assert_eq!(counts(0, 1, 0, 0, 1).exit_code(), 1);
+        assert_eq!(counts(0, 0, 0, 0, 2).exit_code(), 2);
+        assert_eq!(counts(1, 0, 0, 0, 1).exit_code(), 2);
+        assert_eq!(counts(0, 1, 0, 0, 1).exit_code(), 2);
     }
 
     #[test]

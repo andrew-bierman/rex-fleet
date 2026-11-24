@@ -4,7 +4,7 @@
 //! Sessions are tracked by the id `new --json` returned, never by label: duplicate
 //! labels are allowed and make label targets ambiguous (OBSERVED).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,19 +19,33 @@ use crate::store::{SCROLLBACK_WARN_LINES, Store};
 
 /// Sessions this run created and still owes a kill: session id to host.
 #[derive(Clone, Default)]
-pub struct Registry(Arc<Mutex<BTreeMap<String, String>>>);
+pub struct Registry(Arc<Mutex<RegistryInner>>);
+
+#[derive(Default)]
+struct RegistryInner {
+    live: BTreeMap<String, String>,
+    /// Every id this run was ever given, so orphan recovery never touches a session of ours
+    /// that was deliberately kept (`--keep-panes`).
+    seen: BTreeSet<String>,
+}
 
 impl Registry {
     pub fn add(&self, session: &str, host: &str) {
-        self.0.lock().unwrap().insert(session.into(), host.into());
+        let mut g = self.0.lock().unwrap();
+        g.live.insert(session.into(), host.into());
+        g.seen.insert(session.into());
     }
     pub fn remove(&self, session: &str) {
-        self.0.lock().unwrap().remove(session);
+        self.0.lock().unwrap().live.remove(session);
+    }
+    pub fn is_known(&self, session: &str) -> bool {
+        self.0.lock().unwrap().seen.contains(session)
     }
     pub fn snapshot(&self) -> Vec<(String, String)> {
         self.0
             .lock()
             .unwrap()
+            .live
             .iter()
             .map(|(s, h)| (s.clone(), h.clone()))
             .collect()
@@ -68,6 +82,45 @@ async fn kill_session(ctx: &Ctx, host: &str, session: &str) -> Result<(), String
     }
 }
 
+/// After a `new` that failed, timed out or returned something unreadable, the server may
+/// still have created the session, and fleet was never given its id. Find sessions on that
+/// host carrying this run's label that fleet does not know, and kill them. The label is
+/// `fleet-<random>` per run, so this cannot reach another run's or the user's sessions
+/// (a `FLEET_SESSION_LABEL` override is the caller's responsibility). If the host cannot be
+/// asked or a kill fails, say so, with the commands to finish the job by hand.
+async fn recover_orphans(ctx: &Ctx, host: &str, expired: bool, res: &mut HostResult) {
+    if expired {
+        // Give a `new` that was cut off a moment to land on the server before looking.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let manual = |why: &str| {
+        format!(
+            "a session labelled {} may exist on {host} ({why}); check `rex -S {host} ls` and remove it with `rex -S {host} kill SESSION`",
+            ctx.session_label
+        )
+    };
+    let listed = match ctx.rex.sessions(host).await {
+        Ok(o) if o.success() => {
+            crate::rex::sessions_with_label(&o.stdout_text(), &ctx.session_label)
+        }
+        _ => None,
+    };
+    let Some(found) = listed else {
+        res.orphan_warning = Some(manual("could not list its sessions"));
+        return;
+    };
+    let mut failed = false;
+    for id in found.into_iter().filter(|id| !ctx.registry.is_known(id)) {
+        match kill_session(ctx, host, &id).await {
+            Ok(()) => res.orphans_killed.push(id),
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        res.orphan_warning = Some(manual("a kill failed"));
+    }
+}
+
 pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
     if ctx.cancel.is_cancelled() {
         return interrupted(host, State::Skipped);
@@ -89,6 +142,7 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
         }
     };
     if !created.success() {
+        recover_orphans(ctx, host, created.guard_expired, &mut res).await;
         res.duration_ms = elapsed();
         return if created.guard_expired {
             res.with_error(ErrorKind::Transport, "rex new did not finish in time")
@@ -104,6 +158,7 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
     let session = match NewSession::parse(&created.stdout_text()) {
         Ok(s) => s,
         Err(e) => {
+            recover_orphans(ctx, host, false, &mut res).await;
             res.duration_ms = elapsed();
             return res.with_error(ErrorKind::Protocol, format!("{e:#}"));
         }
@@ -245,9 +300,10 @@ pub async fn cleanup(ctx: &Arc<Ctx>, parallel: usize) -> Vec<String> {
     killed
 }
 
-/// Run `hosts` with at most `parallel` in flight. `on_done` sees each terminal result as it
-/// lands; results of interrupted hosts are held until cleanup has run so `killed` is true.
-/// Returns results in the order of `hosts`.
+/// Run `hosts` with at most `parallel` in flight, started in the order given (each host's
+/// permit is taken before its task is spawned, so `--parallel 1` really is one after another).
+/// `on_done` sees each terminal result as it lands; results of interrupted hosts are held
+/// until cleanup has run so `killed` is true. Returns results in the order of `hosts`.
 pub async fn fan_out(
     ctx: Arc<Ctx>,
     hosts: &[String],
@@ -255,40 +311,64 @@ pub async fn fan_out(
     on_done: &mut dyn FnMut(&HostResult),
 ) -> Vec<HostResult> {
     let sem = Arc::new(Semaphore::new(parallel.max(1)));
-    let mut set = JoinSet::new();
+    let mut set: JoinSet<(usize, HostResult)> = JoinSet::new();
     let mut names = HashMap::new();
-    for host in hosts {
-        let (c, s, h) = (ctx.clone(), sem.clone(), host.clone());
-        let handle = set.spawn(async move {
-            let _permit = s.acquire_owned().await.ok();
-            run_host(&c, &h).await
-        });
-        names.insert(handle.id(), host.clone());
-    }
-    let mut done: HashMap<String, HostResult> = HashMap::new();
-    let mut held = Vec::new();
-    while let Some(joined) = set.join_next_with_id().await {
-        let res = match joined {
-            Ok((_, res)) => res,
-            Err(e) => {
-                let host = names.get(&e.id()).cloned().unwrap_or_default();
-                HostResult::new(&host, State::Failed)
-                    .with_error(ErrorKind::Internal, format!("host task failed: {e}"))
+    let mut done: Vec<Option<HostResult>> = hosts.iter().map(|_| None).collect();
+    let mut held: Vec<(usize, HostResult)> = Vec::new();
+    let mut land =
+        |joined: Result<(tokio::task::Id, (usize, HostResult)), tokio::task::JoinError>,
+         names: &HashMap<tokio::task::Id, usize>| {
+            let (idx, res) = match joined {
+                Ok((_, pair)) => pair,
+                Err(e) => {
+                    let idx = names.get(&e.id()).copied().unwrap_or_default();
+                    let host = hosts.get(idx).cloned().unwrap_or_default();
+                    (
+                        idx,
+                        HostResult::new(&host, State::Failed)
+                            .with_error(ErrorKind::Internal, format!("host task failed: {e}")),
+                    )
+                }
+            };
+            if res.interrupted() {
+                held.push((idx, res));
+            } else {
+                on_done(&res);
+                done[idx] = Some(res);
             }
         };
-        if res.interrupted() {
-            held.push(res);
-        } else {
-            on_done(&res);
-            done.insert(res.host.clone(), res);
-        }
+    for (idx, host) in hosts.iter().enumerate() {
+        // Wait for a permit while still landing finished hosts as they complete.
+        let permit = loop {
+            tokio::select! {
+                p = sem.clone().acquire_owned() => break p.ok(),
+                Some(joined) = set.join_next_with_id(), if !set.is_empty() => land(joined, &names),
+            }
+        };
+        let (c, h) = (ctx.clone(), host.clone());
+        let handle = set.spawn(async move {
+            let _permit = permit;
+            (idx, run_host(&c, &h).await)
+        });
+        names.insert(handle.id(), idx);
+    }
+    while let Some(joined) = set.join_next_with_id().await {
+        land(joined, &names);
     }
     // Always: this also catches a session whose task panicked or whose kill failed once.
     let killed = cleanup(&ctx, parallel).await;
-    for mut res in held {
+    for (idx, mut res) in held {
         res.killed = res.session.as_ref().is_some_and(|s| killed.contains(s));
         on_done(&res);
-        done.insert(res.host.clone(), res);
+        done[idx] = Some(res);
     }
-    hosts.iter().filter_map(|h| done.remove(h)).collect()
+    done.into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            r.unwrap_or_else(|| {
+                HostResult::new(&hosts[i], State::Failed)
+                    .with_error(ErrorKind::Internal, "host produced no result")
+            })
+        })
+        .collect()
 }
