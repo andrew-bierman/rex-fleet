@@ -24,7 +24,25 @@ impl State {
     }
 }
 
-/// The one terminal record of a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    Unreachable,
+    CheckUnparsed,
+    CheckFailed,
+    NotChecked,
+    InvalidLabel,
+    Transport,
+    Protocol,
+    Cap,
+    Closed,
+    Timeout,
+    Capture,
+    Store,
+    Interrupted,
+    Internal,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostResult {
     pub host: String,
@@ -36,7 +54,7 @@ pub struct HostResult {
     pub truncated: bool,
     pub scrollback_possibly_dropped: bool,
     pub error: Option<String>,
-    pub error_kind: Option<String>,
+    pub error_kind: Option<ErrorKind>,
     pub session: Option<String>,
     pub block: Option<String>,
     pub killed: bool,
@@ -66,21 +84,21 @@ impl HostResult {
         }
     }
 
-    pub fn set_error(&mut self, kind: &str, message: impl Into<String>) {
-        self.error_kind = Some(kind.to_string());
+    pub fn set_error(&mut self, kind: ErrorKind, message: impl Into<String>) {
+        self.error_kind = Some(kind);
         self.error = Some(crate::sanitize::truncate_chars(
             &crate::sanitize::clean_line(&message.into()),
             300,
         ));
     }
 
-    pub fn with_error(mut self, kind: &str, message: impl Into<String>) -> Self {
+    pub fn with_error(mut self, kind: ErrorKind, message: impl Into<String>) -> Self {
         self.set_error(kind, message);
         self
     }
 
     pub fn interrupted(&self) -> bool {
-        self.error_kind.as_deref() == Some("interrupted")
+        self.error_kind == Some(ErrorKind::Interrupted)
     }
 }
 
@@ -162,7 +180,8 @@ mod tests {
 
     #[test]
     fn errors_are_one_clean_line() {
-        let r = HostResult::new("a", State::Failed).with_error("transport", "x\ny\x1b[31m");
+        let r =
+            HostResult::new("a", State::Failed).with_error(ErrorKind::Transport, "x\ny\x1b[31m");
         assert_eq!(r.error.as_deref(), Some("x\\x0ay"));
     }
 }

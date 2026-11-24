@@ -1,11 +1,13 @@
 //! `fleet run`: plan, confirm, fan out, clean up, report.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
+use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -15,16 +17,14 @@ use crate::exec::{Ctx, Registry, fan_out};
 use crate::hosts::{self, HostEntry, Reach};
 use crate::records::{CMD_BYTES, Common, HostEvent, RunFinish, RunStart, truncate_cmd};
 use crate::report::{Disposition, PlanView, Planned, render_dry_run, render_plan, render_summary};
-use crate::result::{Counts, HostResult, State};
+use crate::result::{Counts, ErrorKind, HostResult, State};
 use crate::rex::{EXPECTED_API_REVISION, RexClient};
 use crate::safety;
 use crate::sanitize::{clean_line, display_label, valid_label};
 use crate::store::Store;
 
 pub enum Fail {
-    /// Bad usage or a safety refusal: exit 64.
     Usage(String),
-    /// Something broke inside fleet or rex: exit 70.
     Internal(anyhow::Error),
 }
 
@@ -99,14 +99,12 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let all_skipped = planned
         .iter()
         .all(|p| matches!(p.disposition, Disposition::Skipped { .. }));
+    eprint!("{}", render_plan(&view));
     if all_skipped {
-        eprint!("{}", render_plan(&view));
         return Err(Fail::Usage(
             "every selected host was skipped; nothing ran".into(),
         ));
     }
-
-    eprint!("{}", render_plan(&view));
     if !to_run.is_empty() && !args.yes {
         if !safety::stdin_is_terminal() {
             return Err(Fail::Usage(
@@ -143,34 +141,27 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let watcher = watch_signals(ctx.clone())?;
 
     let started = Instant::now();
-    let mut write_failed = false;
-    let mut record = |ts: u64, rec: &dyn erased::Record| {
-        if let Err(e) = rec.append(&store, ts) {
-            if !write_failed {
-                eprintln!("fleet: warning: could not write run records: {e:#}");
-            }
-            write_failed = true;
-        }
+    let recorder = Recorder {
+        store: store.clone(),
+        run_id: run_id.clone(),
+        machine,
+        warned: Cell::new(false),
     };
 
     let (cmd, cmd_trunc) = truncate_cmd(&prepared.argv, CMD_BYTES);
-    let ts = now_ms();
-    record(
-        ts,
-        &erased::of(RunStart {
-            common: Common::new(ts, &run_id, &machine),
-            kind: "run_start",
-            user,
-            cmd,
-            cmd_trunc,
-            hosts_selected: planned.iter().map(|p| p.label.clone()).collect(),
-            parallel: usize::from(args.parallel),
-            timeout_ms: u64::try_from(args.timeout.as_millis()).unwrap_or(u64::MAX),
-            keep_panes: args.keep_panes,
-            fleet_version: env!("CARGO_PKG_VERSION"),
-            rex_version,
-        }),
-    );
+    recorder.write(|common| RunStart {
+        common,
+        kind: "run_start",
+        user,
+        cmd,
+        cmd_trunc,
+        hosts_selected: planned.iter().map(|p| p.label.clone()).collect(),
+        parallel: usize::from(args.parallel),
+        timeout_ms: u64::try_from(args.timeout.as_millis()).unwrap_or(u64::MAX),
+        keep_panes: args.keep_panes,
+        fleet_version: env!("CARGO_PKG_VERSION"),
+        rex_version,
+    });
 
     let mut results: HashMap<String, HostResult> = HashMap::new();
     for p in &planned {
@@ -179,12 +170,8 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
             Disposition::Unreachable { kind, detail } => (State::Unreachable, kind, detail),
             Disposition::Skipped { kind, detail } => (State::Skipped, kind, detail),
         };
-        let r = HostResult::new(&p.label, state).with_error(kind, detail.clone());
-        let ts = now_ms();
-        record(
-            ts,
-            &erased::of(HostEvent::finished(Common::new(ts, &run_id, &machine), &r)),
-        );
+        let r = HostResult::new(&p.label, state).with_error(*kind, detail.clone());
+        recorder.host_event(&r);
         results.insert(p.label.clone(), r);
     }
 
@@ -193,13 +180,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         ctx.clone(),
         &hosts,
         usize::from(args.parallel),
-        &mut |r: &HostResult| {
-            let ts = now_ms();
-            record(
-                ts,
-                &erased::of(HostEvent::finished(Common::new(ts, &run_id, &machine), r)),
-            );
-        },
+        &mut |r: &HostResult| recorder.host_event(r),
     )
     .await;
     for r in ran {
@@ -214,18 +195,14 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let counts = Counts::of(&ordered);
     let interrupted = ctx.cancel.is_cancelled();
     let exit = if interrupted { 130 } else { counts.exit_code() };
-    let ts = now_ms();
-    record(
-        ts,
-        &erased::of(RunFinish {
-            common: Common::new(ts, &run_id, &machine),
-            kind: "run_finish",
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            counts,
-            exit,
-            interrupted,
-        }),
-    );
+    recorder.write(|common| RunFinish {
+        common,
+        kind: "run_finish",
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        counts,
+        exit,
+        interrupted,
+    });
     out(&render_summary(
         &ordered,
         &counts,
@@ -236,7 +213,6 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     Ok(exit)
 }
 
-/// Resolve the host selection and reachability into one `Planned` per host.
 async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fail> {
     let listed = rex.hosts_list().await.map_err(Fail::Internal)?;
     if !listed.success() {
@@ -270,24 +246,24 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
                     label: display_label(&h.label),
                     real: String::new(),
                     disposition: Disposition::Skipped {
-                        kind: "invalid_label",
+                        kind: ErrorKind::InvalidLabel,
                         detail: "label has characters that are not safe to pass on".into(),
                     },
                 };
             }
             let disposition = match &reach {
                 Err((kind, detail)) => Disposition::Unreachable {
-                    kind,
+                    kind: *kind,
                     detail: detail.clone(),
                 },
                 Ok(map) => match map.get(&h.label.to_ascii_lowercase()) {
                     Some(Reach::Reachable) => Disposition::Run,
                     Some(Reach::Unreachable(detail)) => Disposition::Unreachable {
-                        kind: "unreachable",
+                        kind: ErrorKind::Unreachable,
                         detail: detail.clone(),
                     },
                     None => Disposition::Unreachable {
-                        kind: "not_checked",
+                        kind: ErrorKind::NotChecked,
                         detail: "rex hosts check did not report this host".into(),
                     },
                 },
@@ -309,7 +285,7 @@ async fn reachability(
     rex: &RexClient,
     labels: &[String],
     args: &RunArgs,
-) -> Result<ReachMap, (&'static str, String)> {
+) -> Result<ReachMap, (ErrorKind, String)> {
     if labels.is_empty() {
         return Ok(ReachMap::new());
     }
@@ -318,31 +294,30 @@ async fn reachability(
         .await
         .map_err(|e| {
             (
-                "check_failed",
+                ErrorKind::CheckFailed,
                 format!("rex hosts check could not run: {e:#}"),
             )
         })?;
     if o.guard_expired {
         return Err((
-            "check_failed",
+            ErrorKind::CheckFailed,
             "rex hosts check did not finish in time".into(),
         ));
     }
     if !o.success() {
         return Err((
-            "check_failed",
+            ErrorKind::CheckFailed,
             format!("rex hosts check failed: {}", describe(&o.stderr, o.code)),
         ));
     }
     let rows = hosts::parse_hosts_check(&o.stdout_text())
-        .map_err(|e| ("check_unparsed", clean_line(&format!("{e:#}"))))?;
+        .map_err(|e| (ErrorKind::CheckUnparsed, clean_line(&format!("{e:#}"))))?;
     Ok(rows
         .into_iter()
         .map(|(l, r)| (l.to_ascii_lowercase(), r))
         .collect())
 }
 
-/// First signal: stop spawning, abort waits, let cleanup run. Second: best-effort kill, exit 130.
 fn watch_signals(ctx: Arc<Ctx>) -> Result<tokio::task::JoinHandle<()>, Fail> {
     let mut int = signal(SignalKind::interrupt()).map_err(|e| Fail::Internal(e.into()))?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| Fail::Internal(e.into()))?;
@@ -358,21 +333,26 @@ fn watch_signals(ctx: Arc<Ctx>) -> Result<tokio::task::JoinHandle<()>, Fail> {
     }))
 }
 
-/// Lets one closure append records of different types.
-mod erased {
-    use crate::store::Store;
-    use serde::Serialize;
+/// Appends records for one run. A write failure warns once and never stops the run.
+struct Recorder {
+    store: Store,
+    run_id: String,
+    machine: String,
+    warned: Cell<bool>,
+}
 
-    pub trait Record {
-        fn append(&self, store: &Store, ts: u64) -> anyhow::Result<()>;
-    }
-    pub struct Of<T>(T);
-    pub fn of<T: Serialize>(t: T) -> Of<T> {
-        Of(t)
-    }
-    impl<T: Serialize> Record for Of<T> {
-        fn append(&self, store: &Store, ts: u64) -> anyhow::Result<()> {
-            store.append(ts, &self.0)
+impl Recorder {
+    fn write<T: Serialize>(&self, build: impl FnOnce(Common) -> T) {
+        let ts = now_ms();
+        let record = build(Common::new(ts, &self.run_id, &self.machine));
+        if let Err(e) = self.store.append(ts, &record)
+            && !self.warned.replace(true)
+        {
+            eprintln!("fleet: warning: could not write run records: {e:#}");
         }
+    }
+
+    fn host_event(&self, result: &HostResult) {
+        self.write(|common| HostEvent::finished(common, result));
     }
 }

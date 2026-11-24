@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::result::{Counts, HostResult, State};
+use crate::result::{Counts, ErrorKind, HostResult, State};
 
 pub const RECORD_VERSION: u32 = 1;
 pub const SOURCE: &str = "rex-fleet";
@@ -64,7 +64,7 @@ pub struct HostEvent {
     pub truncated: bool,
     pub scrollback_possibly_dropped: bool,
     pub error: Option<String>,
-    pub error_kind: Option<String>,
+    pub error_kind: Option<ErrorKind>,
     pub session: Option<String>,
     pub block: Option<String>,
     pub killed: bool,
@@ -86,7 +86,7 @@ impl HostEvent {
             truncated: r.truncated,
             scrollback_possibly_dropped: r.scrollback_possibly_dropped,
             error: r.error.clone(),
-            error_kind: r.error_kind.clone(),
+            error_kind: r.error_kind,
             session: r.session.clone(),
             block: r.block.clone(),
             killed: r.killed,
@@ -106,7 +106,6 @@ pub struct RunFinish {
     pub interrupted: bool,
 }
 
-/// Cut `argv` to about `budget` bytes, on character boundaries. Returns whether it cut.
 pub fn truncate_cmd(argv: &[String], budget: usize) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut used = 0usize;

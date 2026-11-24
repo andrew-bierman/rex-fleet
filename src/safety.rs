@@ -7,7 +7,6 @@ use regex::Regex;
 
 pub struct Prepared {
     pub argv: Vec<String>,
-    /// True when a single script string was wrapped as `bash -c`.
     pub wrapped: bool,
 }
 
@@ -75,7 +74,6 @@ pub fn secret_hits(argv: &[String]) -> Vec<String> {
     hits
 }
 
-/// Ask on stderr, read a line from stdin. Only call this when stdin is a terminal.
 pub fn ask_yes_no(prompt: &str) -> bool {
     eprint!("{prompt} [y/N] ");
     let _ = std::io::stderr().flush();

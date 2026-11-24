@@ -12,7 +12,6 @@ pub fn valid_label(label: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// A printable stand-in for a label that failed `valid_label`.
 pub fn display_label(label: &str) -> String {
     let cleaned: String = clean_line(label)
         .chars()
@@ -43,7 +42,6 @@ pub fn clean_line(s: &str) -> String {
     clean(s, false)
 }
 
-/// Keep at most `max` characters, marking the cut.
 pub fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
