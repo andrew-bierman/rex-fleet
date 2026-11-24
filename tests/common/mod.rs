@@ -154,6 +154,7 @@ pub struct Out {
 pub struct Call {
     pub host: String,
     pub sub: String,
+    pub args: String,
     pub ns: u128,
 }
 
@@ -278,6 +279,7 @@ impl Lab {
                     ns: p.next()?.parse().ok()?,
                     host: p.next()?.into(),
                     sub: p.next()?.into(),
+                    args: p.next().unwrap_or_default().into(),
                 })
             })
             .collect()

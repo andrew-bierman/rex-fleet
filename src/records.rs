@@ -69,6 +69,8 @@ pub struct HostEvent {
     pub block: Option<String>,
     pub killed: bool,
     pub kill_error: Option<String>,
+    pub orphans_killed: Vec<String>,
+    pub orphan_warning: Option<String>,
 }
 
 impl HostEvent {
@@ -91,6 +93,8 @@ impl HostEvent {
             block: r.block.clone(),
             killed: r.killed,
             kill_error: r.kill_error.clone(),
+            orphans_killed: r.orphans_killed.clone(),
+            orphan_warning: r.orphan_warning.clone(),
         }
     }
 }

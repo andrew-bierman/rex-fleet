@@ -283,6 +283,17 @@ fn a_dead_host_does_not_stall_the_run() {
     assert!(g["session"].is_null());
 }
 
+/// With one server permit both hosts race for it, so which one wins is not asserted:
+/// exactly one is ok and the other is the cap error.
+fn ok_and_cap(lab: &Lab) -> (Value, Value) {
+    let (a, b) = (lab.event("alpha"), lab.event("bravo"));
+    match (a["state"].as_str(), b["state"].as_str()) {
+        (Some("ok"), Some("failed")) => (a, b),
+        (Some("failed"), Some("ok")) => (b, a),
+        other => panic!("expected one ok and one cap, got {other:?}: {a} {b}"),
+    }
+}
+
 #[test]
 fn a_server_session_cap_is_a_distinct_error_and_keep_panes_keeps() {
     need_rex!();
@@ -300,10 +311,9 @@ fn a_server_session_cap_is_a_distinct_error_and_keep_panes_keeps() {
         "0.2",
     ]);
     assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
-    let a = lab.event("alpha");
+    let (a, b) = ok_and_cap(&lab);
     assert_eq!(a["state"], "ok");
     assert_eq!(a["killed"], false, "--keep-panes keeps finished sessions");
-    let b = lab.event("bravo");
     assert_eq!(
         (b["state"].as_str(), b["error_kind"].as_str()),
         (Some("failed"), Some("cap"))
@@ -344,7 +354,7 @@ fn a_server_block_cap_is_classified_as_cap() {
         "0.2",
     ]);
     assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
-    let b = lab.event("bravo");
+    let (_, b) = ok_and_cap(&lab);
     assert_eq!(b["error_kind"], "cap", "{b}");
     assert!(b["error"].as_str().unwrap().contains("limit reached"));
     assert_eq!(
@@ -495,36 +505,184 @@ fn safety_refusals_exit_64_and_run_nothing() {
 }
 
 #[test]
-fn a_secret_looking_command_is_flagged_loudly() {
+fn a_secret_looking_command_is_refused_unless_allowed_and_then_redacted_in_records() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
-    let out = lab.run(&["--dry", "--", "deploy", "TOKEN=abc123"]);
-    assert_eq!(out.code, 0);
+    let dry = lab.run(&["--dry", "--", "deploy", "TOKEN=abc123"]);
+    assert_eq!(dry.code, 0);
     assert!(
-        out.stdout.contains("WARNING") && out.stdout.contains("secret"),
+        dry.stdout.contains("WARNING") && dry.stdout.contains("secret"),
         "{}",
-        out.stdout
+        dry.stdout
     );
-    let refused = lab.run(&["--", "deploy", "TOKEN=abc123"]);
-    assert_eq!(refused.code, 64);
-    assert!(refused.stderr.contains("WARNING"));
+    // --yes alone is not enough.
+    let refused = lab.run(&["--yes", "--", "echo", "TOKEN=supersecret123"]);
+    assert_eq!(refused.code, 64, "{}", refused.stderr);
+    assert!(refused.stderr.contains("--allow-secret-args"));
+    assert!(
+        lab.calls().iter().all(|c| c.sub != "new"),
+        "nothing may run"
+    );
+    assert!(lab.records().is_empty());
+
+    let allowed = lab.run(&[
+        "--yes",
+        "--allow-secret-args",
+        "--",
+        "echo",
+        "TOKEN=supersecret123",
+    ]);
+    assert_eq!(allowed.code, 0, "{}", allowed.stderr);
+    assert_eq!(lab.event("alpha")["state"], "ok");
+    let mut raw = String::new();
+    for f in std::fs::read_dir(lab.state_dir().join("runs")).unwrap() {
+        raw.push_str(&std::fs::read_to_string(f.unwrap().path()).unwrap());
+    }
+    assert!(
+        !raw.contains("supersecret123"),
+        "secret leaked into records: {raw}"
+    );
+    assert_eq!(
+        lab.records()[0]["cmd"],
+        serde_json::json!(["echo", "<redacted>"])
+    );
 }
 
 #[test]
-fn an_unsafe_host_label_is_skipped_not_passed_on() {
+fn an_unsafe_host_label_is_skipped_not_passed_on_and_fails_the_exit_code() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
     lab.write_hosts(&["alpha", "bad label;rm"]);
     lab.write_check(r#"{"hosts":[{"label":"alpha","status":"reachable"},{"label":"bad label;rm","status":"reachable"}]}"#);
     let out = lab.run(&["--yes", "--", "echo", "hi"]);
-    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.code, 2,
+        "a skipped host is not success: {}\n{}",
+        out.stdout, out.stderr
+    );
     assert_eq!(lab.event("alpha")["state"], "ok");
-    let skipped = lab.event("bad_label_rm");
+    let skipped = lab.event("bad_label_rm (invalid label #2)");
     assert_eq!(
         (skipped["state"].as_str(), skipped["error_kind"].as_str()),
         (Some("skipped"), Some("invalid_label"))
     );
     assert!(lab.calls().iter().all(|c| !c.host.contains("bad")));
+}
+
+#[test]
+fn a_sanitised_label_that_collides_with_a_real_host_does_not_hide_it() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha", "bad_label_rm"]);
+    lab.write_hosts(&["alpha", "bad label;rm", "bad_label_rm"]);
+    lab.write_check(r#"{"hosts":[{"label":"alpha","status":"reachable"},{"label":"bad_label_rm","status":"reachable"}]}"#);
+    let out = lab.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let finish = lab.finish();
+    assert_eq!(finish["counts"]["ok"], 2);
+    assert_eq!(finish["counts"]["skipped"], 1);
+    let hosts: Vec<String> = lab
+        .events()
+        .iter()
+        .map(|e| e["host"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(hosts.len(), 3, "{hosts:?}");
+    assert_eq!(lab.event("bad_label_rm")["state"], "ok");
+    assert!(out.stdout.contains("skipped 1"), "{}", out.stdout);
+}
+
+#[test]
+fn hosts_whose_labels_differ_only_by_case_are_not_merged() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    lab.write_hosts(&["alpha", "ALPHA"]);
+    lab.write_check(r#"{"hosts":[{"label":"alpha","status":"reachable"}]}"#);
+    let out = lab.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let e = lab.event("ALPHA (duplicate #2)");
+    assert_eq!(
+        (e["state"].as_str(), e["error_kind"].as_str()),
+        (Some("skipped"), Some("duplicate_label"))
+    );
+    assert_eq!(lab.event("alpha")["state"], "ok");
+    assert_eq!(lab.events().len(), 2);
+}
+
+fn event_sessions_on_server(lab: &Lab) -> Vec<String> {
+    lab.servers[0].sessions()
+}
+
+#[test]
+fn a_new_that_hangs_after_creating_the_session_is_recovered_by_label() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--call-timeout", "1s", "--", "sleep", "300"]);
+    cmd.env("FLEET_SHIM_NEW_HANG", "1");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{stdout}");
+    let e = lab.event("alpha");
+    assert_eq!(e["error_kind"], "transport");
+    assert_eq!(e["orphans_killed"].as_array().unwrap().len(), 1, "{e}");
+    assert!(e["orphan_warning"].is_null());
+    assert!(stdout.contains("never told about"), "{stdout}");
+    assert!(
+        event_sessions_on_server(&lab).is_empty(),
+        "orphan session leaked"
+    );
+}
+
+#[test]
+fn a_new_with_unparsable_json_is_recovered_by_label() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env("FLEET_SHIM_NEW_TRUNCATE", "1");
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let e = lab.event("alpha");
+    assert_eq!(e["error_kind"], "protocol");
+    assert_eq!(e["orphans_killed"].as_array().unwrap().len(), 1, "{e}");
+    assert!(event_sessions_on_server(&lab).is_empty());
+}
+
+#[test]
+fn hostile_ids_from_a_host_are_a_protocol_error_and_never_reach_argv() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env("FLEET_SHIM_NEW_HOSTILE_IDS", "1");
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(lab.event("alpha")["error_kind"], "protocol");
+    assert!(
+        lab.calls()
+            .iter()
+            .all(|c| !c.args.contains("--version") && !c.args.contains("--help")),
+        "ids reached argv"
+    );
+    assert!(event_sessions_on_server(&lab).is_empty(), "session leaked");
+}
+
+#[test]
+fn when_orphans_cannot_be_listed_the_summary_says_what_to_run_by_hand() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env("FLEET_SHIM_NEW_TRUNCATE", "1")
+        .env("FLEET_SHIM_LS_FAIL", "1");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stdout.contains("WARNING: alpha"), "{stdout}");
+    assert!(
+        stdout.contains("rex -S alpha ls") && stdout.contains("spike-rex-fleet"),
+        "{stdout}"
+    );
+    assert!(lab.event("alpha")["orphan_warning"].is_string());
+    // Clean the leftover so the test leaves nothing behind.
+    for s in lab.servers[0].sessions() {
+        lab.servers[0].rex(&["kill", &s]);
+    }
 }
 
 #[test]
@@ -610,6 +768,12 @@ fn sigint_kills_every_session_and_records_the_interruption() {
 fn sigterm_does_the_same() {
     need_rex!();
     signal_cleanup_case(libc::SIGTERM, false);
+}
+
+#[test]
+fn sighup_does_the_same() {
+    need_rex!();
+    signal_cleanup_case(libc::SIGHUP, false);
 }
 
 #[test]

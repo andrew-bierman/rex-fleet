@@ -192,6 +192,19 @@ pub fn render_summary(
             );
         }
     }
+    for r in results {
+        if !r.orphans_killed.is_empty() {
+            let _ = writeln!(
+                out,
+                "note: {} had a session fleet was never told about (the `rex new` did not return cleanly); found by label and killed: {}",
+                clean_line(&r.host),
+                clean_line(&r.orphans_killed.join(", "))
+            );
+        }
+        if let Some(w) = &r.orphan_warning {
+            let _ = writeln!(out, "WARNING: {}: {}", clean_line(&r.host), clean_line(w));
+        }
+    }
     if tail_lines > 0 {
         for r in results.iter().filter(|r| r.preview.is_some()) {
             let text = clean_text(r.preview.as_deref().unwrap_or(""));

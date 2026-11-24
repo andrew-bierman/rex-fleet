@@ -47,6 +47,12 @@ fn out(text: &str) {
 pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let prepared = safety::prepare_command(&args.command).map_err(Fail::Usage)?;
     let secret_hits = safety::secret_hits(&prepared.argv);
+    if !secret_hits.is_empty() && !args.dry && !args.allow_secret_args {
+        return Err(Fail::Usage(format!(
+            "refusing to run: the command looks like it carries a secret ({}). Arguments are visible in `ps` on every host. Put the secret in a file on the host instead, or pass --allow-secret-args to run anyway (flagged arguments are then redacted in the run records, not on the hosts)",
+            secret_hits.join("; ")
+        )));
+    }
     let bin = std::env::var_os("FLEET_REX_BIN")
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| "rex".into());
@@ -148,7 +154,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         warned: Cell::new(false),
     };
 
-    let (cmd, cmd_trunc) = truncate_cmd(&prepared.argv, CMD_BYTES);
+    let (cmd, cmd_trunc) = truncate_cmd(&safety::redact(&prepared.argv), CMD_BYTES);
     recorder.write(|common| RunStart {
         common,
         kind: "run_start",
@@ -163,8 +169,9 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         rex_version,
     });
 
-    let mut results: HashMap<String, HostResult> = HashMap::new();
-    for p in &planned {
+    // Results are kept by position in `planned`, never by label: labels can collide.
+    let mut results: Vec<Option<HostResult>> = planned.iter().map(|_| None).collect();
+    for (i, p) in planned.iter().enumerate() {
         let (state, kind, detail) = match &p.disposition {
             Disposition::Run => continue,
             Disposition::Unreachable { kind, detail } => (State::Unreachable, kind, detail),
@@ -172,9 +179,15 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         };
         let r = HostResult::new(&p.label, state).with_error(*kind, detail.clone());
         recorder.host_event(&r);
-        results.insert(p.label.clone(), r);
+        results[i] = Some(r);
     }
 
+    let run_idx: Vec<usize> = planned
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| matches!(p.disposition, Disposition::Run))
+        .map(|(i, _)| i)
+        .collect();
     let hosts: Vec<String> = to_run.iter().map(|p| p.real.clone()).collect();
     let ran = fan_out(
         ctx.clone(),
@@ -183,15 +196,12 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         &mut |r: &HostResult| recorder.host_event(r),
     )
     .await;
-    for r in ran {
-        results.insert(r.host.clone(), r);
+    for (i, r) in run_idx.into_iter().zip(ran) {
+        results[i] = Some(r);
     }
     watcher.abort();
 
-    let ordered: Vec<HostResult> = planned
-        .iter()
-        .filter_map(|p| results.remove(&p.label))
-        .collect();
+    let ordered: Vec<HostResult> = results.into_iter().flatten().collect();
     let counts = Counts::of(&ordered);
     let interrupted = ctx.cancel.is_cancelled();
     let exit = if interrupted { 130 } else { counts.exit_code() };
@@ -231,23 +241,44 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
         }
     };
 
+    // A label that repeats an earlier one, ignoring case (the reachability map is lowercased),
+    // is skipped rather than merged into it.
+    let mut seen = std::collections::HashSet::new();
+    let dup: Vec<bool> = selected
+        .iter()
+        .map(|h| !seen.insert(h.label.to_ascii_lowercase()))
+        .collect();
     let valid: Vec<String> = selected
         .iter()
-        .filter(|h| valid_label(&h.label))
-        .map(|h| h.label.clone())
+        .zip(&dup)
+        .filter(|(h, d)| valid_label(&h.label) && !**d)
+        .map(|(h, _)| h.label.clone())
         .collect();
     let reach = reachability(rex, &valid, args).await;
 
     Ok(selected
         .into_iter()
-        .map(|h| {
+        .zip(dup)
+        .enumerate()
+        .map(|(i, (h, is_dup))| {
+            // Stand-in labels carry the position, so no two rows can share one.
             if !valid_label(&h.label) {
                 return Planned {
-                    label: display_label(&h.label),
+                    label: format!("{} (invalid label #{})", display_label(&h.label), i + 1),
                     real: String::new(),
                     disposition: Disposition::Skipped {
                         kind: ErrorKind::InvalidLabel,
                         detail: "label has characters that are not safe to pass on".into(),
+                    },
+                };
+            }
+            if is_dup {
+                return Planned {
+                    label: format!("{} (duplicate #{})", h.label, i + 1),
+                    real: String::new(),
+                    disposition: Disposition::Skipped {
+                        kind: ErrorKind::DuplicateLabel,
+                        detail: "another selected host has this label, ignoring case".into(),
                     },
                 };
             }
@@ -318,14 +349,21 @@ async fn reachability(
         .collect())
 }
 
+/// SIGINT, SIGTERM and SIGHUP (a closed terminal or a dropped SSH connection) all clean up.
 fn watch_signals(ctx: Arc<Ctx>) -> Result<tokio::task::JoinHandle<()>, Fail> {
-    let mut int = signal(SignalKind::interrupt()).map_err(|e| Fail::Internal(e.into()))?;
-    let mut term = signal(SignalKind::terminate()).map_err(|e| Fail::Internal(e.into()))?;
+    let mk = |k| signal(k).map_err(|e| Fail::Internal(e.into()));
+    let mut int = mk(SignalKind::interrupt())?;
+    let mut term = mk(SignalKind::terminate())?;
+    let mut hup = mk(SignalKind::hangup())?;
     Ok(tokio::spawn(async move {
-        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {} }
-        eprintln!("fleet: interrupted; cleaning up sessions (signal again to give up waiting)");
+        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
+        // Not `eprintln!`: after SIGHUP the terminal may be gone and that write would panic.
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet: interrupted; cleaning up sessions (signal again to give up waiting)"
+        );
         ctx.cancel.cancel();
-        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {} }
+        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
         for (session, host) in ctx.registry.snapshot() {
             ctx.rex.spawn_kill_detached(&host, &session);
         }
