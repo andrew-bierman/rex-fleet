@@ -1,6 +1,6 @@
 # rex-fleet
 
-`fleet run -- COMMAND` runs one command on your Rex hosts at once and tells you what happened on each: `ok`, `failed`, `unreachable`, `timeout` or `skipped`, with the output and a durable record. A dead host never stalls the run, and the Rex sessions it creates are always killed afterwards.
+`fleet run -- COMMAND` runs one command on your Rex hosts at once and tells you what happened on each: `ok`, `failed`, `unreachable`, `timeout` or `skipped`, with the output and a durable record. A dead host never stalls the run, and the Rex sessions it creates are killed afterwards, on success, error, timeout and on SIGINT, SIGTERM or SIGHUP. The exceptions: fleet itself is SIGKILLed or the machine dies, or a kill call fails. Then a session can be left on a host; `rex -S HOST ls` lists it (fleet's sessions are labelled `fleet-<random>`, shown in the summary when one is left) and `rex -S HOST kill SESSION` removes it.
 
 It is a command runner. It is not the "fleet ops dashboard" (a live view of what agents and commands are running across machines); that is recorded as an open question in [docs/DESIGN.md](docs/DESIGN.md) and is design-only for now.
 
@@ -42,7 +42,7 @@ fleet run --yes -- 'df -h / && free -m'
 fleet run --yes -- bash -c 'journalctl -u tailscaled --since -1h > /tmp/ts.log; wc -l /tmp/ts.log'
 ```
 
-The COMMAND goes after `--`. Rex executes it directly, not through a shell, so a lone string with whitespace is wrapped as `bash -c` and `--dry` shows the exact argv. Do not put secrets on the command line: arguments are visible in `ps` on the host and are saved in the run records. A command that looks like it carries a secret is flagged in the plan with a warning.
+The COMMAND goes after `--`. Rex executes it directly, not through a shell, so a lone string with whitespace is wrapped as `bash -c` and `--dry` shows the exact argv. Do not put secrets on the command line: arguments are visible in `ps` on the host and are saved in the run records. A command that looks like it carries a secret is flagged in `--dry` and refused on a real run unless you pass `--allow-secret-args`; even then the flagged arguments are written as `<redacted>` in the run records (they are still visible in `ps` on the host).
 
 Sample summary (from a run against a throwaway local server, with a fixture marking `charlie` unreachable):
 
@@ -71,6 +71,7 @@ ok 2  failed 0  unreachable 1  timeout 0  skipped 0
 | `--dry` | off | Print the plan and stop. Starts no session and writes no record. |
 | `--keep-panes` | off | Leave finished hosts' sessions open and list them. A timed-out command is still killed, and Ctrl-C always kills what is still running. |
 | `-y`, `--yes` | off | Skip the confirmation. Required when stdin is not a terminal. |
+| `--allow-secret-args` | off | Run a command that looks like it carries a secret. Without it such a command is refused (exit 64). Flagged arguments are redacted in the records either way. |
 
 Durations are like `30s`, `2m`. Sizes are like `64KiB`, `1MiB`. Environment: `FLEET_REX_BIN` (the rex binary, default `rex`), `REX_FLEET_DIR` (state directory), `FLEET_SESSION_LABEL` (label given to the sessions fleet creates, default `fleet-<random>`; the tests set `spike-rex-fleet`).
 
@@ -80,12 +81,12 @@ Durations are like `30s`, `2m`. Sizes are like `64KiB`, `1MiB`. Environment: `FL
 | --- | --- |
 | 0 | Every host that ran finished `ok`. |
 | 1 | At least one host `failed` (the command exited nonzero, or a transport error, a closed block, a server cap). |
-| 2 | At least one host was `unreachable` or `timeout`. Wins over 1. |
+| 2 | At least one host was `unreachable`, `timeout` or `skipped` (a selected host that never ran is not success). Wins over 1. |
 | 64 | Usage error or safety refusal: empty command, no `--yes` without a terminal, a selector matching nothing, no hosts, every host skipped. Nothing ran. |
 | 70 | Internal error, for example `rex` could not be started or its host list was not understood. |
-| 130 | Interrupted by SIGINT or SIGTERM. Sessions were killed and a `run_finish` record says `interrupted`. |
+| 130 | Interrupted by SIGINT, SIGTERM or SIGHUP (a closed terminal or a dropped SSH connection). Sessions were killed and a `run_finish` record says `interrupted`. |
 
-Clap's own usage errors are mapped to 64 too, so 2 always means "a host was unreachable or timed out".
+Clap's own usage errors are mapped to 64 too, so 2 always means "a selected host was unreachable, timed out or was skipped".
 
 ## What is recorded
 
@@ -98,20 +99,21 @@ Fields and the mapping to `~/Code/rex-ledger` records are in [docs/DESIGN.md](do
 
 ## Safety
 
-- Refuses an empty or whitespace-only command, and a run with no `--yes` when stdin is not a terminal (exit 64).
+- Refuses an empty or whitespace-only command, a secret-looking command without `--allow-secret-args`, and a run with no `--yes` when stdin is not a terminal (exit 64).
 - Shows the exact command and host list before running, and asks (default no).
 - Only touches hosts that Rex lists and that `rex hosts check` reports as `reachable`. If the check cannot be read, every host is treated as unreachable: it never runs blind.
 - Host labels must match `[A-Za-z0-9][A-Za-z0-9._-]{0,62}`; others are `skipped`, never passed to `rex -S` or used as a filename.
 - Every rex call is an argv list (never a shell string) with `--timeout` and `--autostart=false`, in a scrubbed environment (`REX_BLOCK`, `REX_SESSION` and similar are not passed on). `rex` children run in their own process group.
 - Text from hosts (errors, output, labels) is stripped of escape sequences and control characters before it reaches your terminal.
-- Sessions are tracked by the id `rex new --json` returned, never by label, and killed after capture, on timeout, on error and on SIGINT/SIGTERM. A second signal gives up waiting and starts the kills without waiting for them.
+- Sessions are tracked by the id `rex new --json` returned, never by label, and killed after capture, on timeout, on error and on SIGINT, SIGTERM or SIGHUP. A second signal gives up waiting and starts the kills without waiting for them.
 
 ## Honest limits
 
 - One command per invocation: no stdin, no file transfer, no retries, no per-host arguments. Each host runs the command once.
 - Output is what the terminal block shows, with stdout and stderr merged. Rex capture has no size flag and its scrollback drops the oldest lines (about 100,000; 95,714 kept of 200,000 was observed), so `fleet` keeps the tail and flags `truncated` and `scrollback_possibly_dropped`. Full-screen programs show only their current screen. Redirect long output to a file in the command.
 - `timeout` and `failed` are decided from what `rex wait --json` printed, not from its exit code alone (a command that exits 1 and a wait that timed out both exit 1).
-- If `rex new` times out on our side after the server already created the session, fleet cannot know the id and cannot kill it.
+- If `rex new` times out on our side, exits nonzero, or prints JSON fleet cannot read, the server may still have created the session without fleet learning its id. Fleet then lists that host's sessions (`rex -S HOST ls --json`, read-only), and kills only those labelled with this run's `fleet-<random>` label that it was not already given. If the host cannot be listed or a kill fails, the summary prints a WARNING with the label and the `rex -S HOST ls` / `kill` commands. A `new` that lands on the server after the 0.5 s look is not covered. Not run against a remote; see UNTESTED.
+- Session and block ids that a host returns must look like `session:<hex-and-dashes>` / `block:<...>`; anything else is a protocol error and is never placed in a command line. Later calls also put ids after `--` or in `--flag=value` form.
 - The command's arguments are in `ps` on the host and in the run records (cut to 2000 bytes).
 - Concurrency is per `fleet` invocation; two invocations can still hit the same host. Server caps (64 sessions, 1024 blocks by default, docs l.6906) are reported as `error_kind: cap`; fleet does not retry.
 - The host list is whatever the local Rex lists. This machine's list is empty, so here `fleet run` refuses with "no hosts" (64) and `--dry` says so (0).
@@ -121,15 +123,15 @@ Fields and the mapping to `~/Code/rex-ledger` records are in [docs/DESIGN.md](do
 
 Everything below has not been observed against a real remote host or a real non-empty host list. The end-to-end tests run the real `fleet` against the real `rex` CLI and real (throwaway, local) Rex servers, and only the host list and reachability check come from fixtures.
 
-- Any execution over Tailscale: `new`, `wait`, `capture`, `kill` against a remote host.
-- The exact JSON of `rex hosts check --json` per host. This machine has no hosts, so only `{"hosts":[]}` was seen. The parser accepts several spellings (`label|host|name`, `status|state|reachable`) and fails closed on anything it cannot read; `tests/fixtures/hosts_check_mixed.json` is an invented shape, not Rex output. The per-host shape of `rex hosts list --json` follows `rex api describe hosts.list`; the CLI's non-empty output was not seen either.
+- Any execution over Tailscale: `new`, `wait`, `capture`, `kill` against a remote host, and the orphan recovery (`rex ls --json` by label after a failed `new`) against a remote host. Locally it is tested with a shim that creates the session and then hangs, cuts the JSON short or fails the listing.
+- The exact JSON of `rex hosts check --json` per host. This machine has no hosts, so only `{"hosts":[]}` was seen. The parser accepts several spellings (`label|host|name`, `status|state|reachable`) and fails closed on anything it cannot read; `tests/fixtures/hosts_check_mixed.json` is an invented shape, not Rex output. The per-host fields of `rex hosts list --json` (`id`, `label`, `endpoints`) follow `rex api describe hosts.list`, but the CLI's wrapper (`home`, `hosts`, `warnings`) differs from that API schema (`hosts`, `hash`, `diagnostics`) and was seen only in the output for an empty list. `tests/fixtures/hosts_list.json` adds invented host rows (see its `_note`); the CLI's non-empty output was not seen. The parser reads only `label`.
 - How long `rex hosts check` takes with a real down host (docs: up to `--timeout` per host, all in parallel).
 - That `rex -S LABEL` accepts every label `hosts list` prints, and what `--autostart=false` does against a remote with no server.
 - That `bash` exists on every target, and remote permission or auth failures.
 - A fleet of more than a handful of hosts, and long-running (hours) commands.
 - Behaviour on a machine where `rex` is a different build than 0.1.0-preview.22.
 
-What is tested (by running it): unit tests for classification, parsing, selection, sanitising, records and the safety rules; end-to-end runs for success, a failing command, exit 1 versus timeout, cancel (SIGINT, SIGTERM, double SIGINT, queued hosts), unreachable and garbage-check simulation with the fake `rex` shim, a dead address, server session and block caps, `--keep-panes`, duplicate session labels, ANSI and wrapped and huge output, empty and unsafe input, and `--dry`.
+What is tested (by running it): unit tests for classification, parsing, selection, sanitising, records and the safety rules; end-to-end runs for success, a failing command, exit 1 versus timeout, cancel (SIGINT, SIGTERM, SIGHUP, double SIGINT, queued hosts), orphan recovery after a hung or truncated `new`, hostile ids, label collisions, unreachable and garbage-check simulation with the fake `rex` shim, a dead address, server session and block caps, `--keep-panes`, duplicate session labels, ANSI and wrapped and huge output, empty and unsafe input, and `--dry`.
 
 ## Manual one-host trial
 
@@ -157,7 +159,8 @@ Line numbers refer to the cached copy at `~/.cache/rex-docs/llms-full.txt` (the 
 | Clean up | `rex kill`, docs l.6096 |
 | Host list | `rex hosts list`, docs l.7277 |
 | Reachability | `rex hosts check`, docs l.7333 (statuses `reachable`, `not reachable from here`, `down`) |
+| List sessions (orphan recovery) | `rex ls`, docs l.5895 (`--json`) |
 | Version and API revision | `rex whoami`, docs l.7351 |
 | `-S`, `--timeout`, `--autostart` | Global options, docs l.7587 |
 | Server caps | `rex server run`, docs l.6878 (caps at l.6906) |
-| Why not a config action | A Lua action running `rex.exec` has 30 seconds to finish (docs l.867); a terminal block has no such limit |
+| Why not a config action | A Lua action running `rex.exec` has 30 seconds to finish (docs l.886, l.7729); a terminal block has no such limit |

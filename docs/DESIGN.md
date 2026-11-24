@@ -8,7 +8,7 @@ The plan this was built from is [PLAN.md](PLAN.md). The user-facing guide is the
 
 Run one command on a chosen set of the user's own Rex hosts, and get one clear result per host without a dead host stalling the run or a session being left behind. Hosts, reachability and transport all come from Rex: Rex's Tailscale support is the transport, so there is no SSH layer and no inventory file.
 
-Rex has no remote-exec primitive in config: a Lua action's `rex.exec` has 30 seconds to finish (docs l.867), and the research notes say it runs locally. The supported way to run something on a host is a terminal block there, driven from the CLI with `-S`. That is what `fleet` does.
+Rex has no remote-exec primitive in config: a Lua action's `rex.exec` has 30 seconds to finish (docs l.886, l.7729), and the research notes say it runs locally. The supported way to run something on a host is a terminal block there, driven from the CLI with `-S`. That is what `fleet` does.
 
 ## Flow
 
@@ -26,7 +26,7 @@ fleet run [flags] -- COMMAND
       capture -s S -b B --trim --unwrap  cap to the tail, write the output file
       kill S                             unless --keep-panes (always on timeout)
       host_event record
-  SIGINT/SIGTERM anywhere -> stop spawning, abort waits, kill what is registered
+  SIGINT/SIGTERM/SIGHUP anywhere -> stop spawning, abort waits, kill what is registered
   run_finish record, summary table, exit code
 ```
 
@@ -37,6 +37,7 @@ Rex commands and where the docs describe them:
 - `rex -S HOST new LABEL --json --keep-open -- ARGV...` (docs l.5882): creates the session and block. OBSERVED output: `{session_id, initial_windows:[{window_id, block_ids[], revision}]}`. The command is executed directly, not through a shell (OBSERVED: `echo a; false` as one string gives exit 127), and argv is preserved exactly.
 - `rex -S HOST wait -s S B --for T --json` (docs l.6763): with `--keep-open` it returns the child's exit code and can be repeated.
 - `rex -S HOST capture -s S -b B --trim --unwrap` (docs l.6070): text format strips ANSI (OBSERVED); `--unwrap` joins wrapped rows (OBSERVED, a 300-character line came back as 80,80,80,60 without it).
+- `rex -S HOST ls --json` (docs l.5895): read-only. OBSERVED `{"sessions":[{"session_id","label"}]}`. Used only to find sessions a failed `new` may have left behind.
 - `rex -S HOST kill S` (docs l.6096): no options; a nonexistent id exits 3 "not a valid session ID" (OBSERVED), which fleet treats as already gone.
 - `rex whoami --json` (docs l.7351): `rex_version` and `api_revision`, printed in the plan and recorded in `run_start`. A revision other than 19 prints a warning, never a refusal.
 - Global options `-S`, `--timeout`, `--autostart` (docs l.7587): every call carries `--timeout` and `--autostart=false`, so a dead host fails fast and fleet can never start a server on a host.
@@ -76,7 +77,9 @@ Defaults are 64 sessions, 1024 blocks, 64 windows per session and 64 panes per w
 
 ### Cleanup and signals
 
-Every session id is registered the moment `new --json` returns and removed when its kill succeeds (or reports it is already gone). The first SIGINT or SIGTERM cancels a shared token: queued hosts become `skipped`, hosts in flight stop waiting and become `failed` with `error_kind: interrupted`, then every registered session is killed with bounded concurrency, and `run_finish` records `interrupted: true` and exit 130. A second signal does not wait: it starts `rex kill` (docs l.6096) for whatever is still registered and exits 130. `rex` children run in their own process group, so a terminal Ctrl-C reaches fleet alone and the cleanup `rex kill` calls are not killed with it. `new` is not raced against cancellation, because dropping it mid-flight could orphan a session. Cleanup also runs after a normal run, which catches a session whose task panicked or whose first kill failed.
+Every session id is registered the moment `new --json` returns and removed when its kill succeeds (or reports it is already gone). The first SIGINT, SIGTERM or SIGHUP cancels a shared token: queued hosts become `skipped`, hosts in flight stop waiting and become `failed` with `error_kind: interrupted`, then every registered session is killed with bounded concurrency, and `run_finish` records `interrupted: true` and exit 130. A second signal does not wait: it starts `rex kill` (docs l.6096) for whatever is still registered and exits 130. `rex` children run in their own process group, so a terminal Ctrl-C reaches fleet alone and the cleanup `rex kill` calls are not killed with it. `new` is not raced against cancellation, because dropping it mid-flight could orphan a session. Cleanup also runs after a normal run, which catches a session whose task panicked or whose first kill failed.
+
+If `new` still fails to return cleanly (guard timeout, nonzero exit, unreadable JSON) the server may have created a session fleet has no id for. Fleet then runs `rex -S HOST ls --json` (docs l.5895) and kills sessions carrying this run's `fleet-<random>` label that it was not given (docs l.6096). If it cannot list or kill, the summary and the record carry a warning naming the label and the manual commands. Ids a host returns are validated (`session:` / `block:` plus hex and dashes) and placed after `--` or in `--flag=value` form, so a hostile host cannot inject flags into later calls.
 
 ### Records
 
@@ -89,15 +92,15 @@ out/<run_id>/<host>.txt        captured output, referenced by output_ref (relati
 
 Each line is one JSON object written with a single `write(2)` to an `O_APPEND` file and kept under 4 KiB (the command is cut to 2000 bytes first, then error text, then the host list, which sets `hosts_selected_trunc`). Common fields: `v` (1), `kind`, `source` (`rex-fleet`), `ts` (epoch ms), `run_id` (a ULID), `host_machine`. Readers ignore unknown fields and kinds; fleet only adds fields and bumps `v` for a breaking change.
 
-`host_event` (`event: "finished"`, one per host): `host`, `state` (`ok|failed|unreachable|timeout|skipped`), `exit_code` (null unless the child's status is known), `duration_ms` (from just before `new` to just after `wait` returns), `output_ref`, `output_bytes`, `truncated`, `scrollback_possibly_dropped`, `error` (one sanitised line under 300 characters), `error_kind`, `session`, `block`, `killed`, `kill_error`. `error_kind` values: `unreachable`, `check_unparsed`, `check_failed`, `not_checked`, `invalid_label`, `transport`, `protocol`, `cap`, `closed`, `timeout`, `capture`, `store`, `interrupted`, `internal`. The non-terminal events `spawned` and `cleaned_up` that the plan allowed are not emitted in v0.
+`host_event` (`event: "finished"`, one per host): `host`, `state` (`ok|failed|unreachable|timeout|skipped`), `exit_code` (null unless the child's status is known), `duration_ms` (from just before `new` to just after `wait` returns), `output_ref`, `output_bytes`, `truncated`, `scrollback_possibly_dropped`, `error` (one sanitised line under 300 characters), `error_kind`, `session`, `block`, `killed`, `kill_error`. `orphans_killed` (ids found by label and killed after a `new` that did not return cleanly), `orphan_warning`. `error_kind` values: `unreachable`, `check_unparsed`, `check_failed`, `not_checked`, `invalid_label`, `duplicate_label`, `transport`, `protocol`, `cap`, `closed`, `timeout`, `capture`, `store`, `interrupted`, `internal`. The non-terminal events `spawned` and `cleaned_up` that the plan allowed are not emitted in v0.
 
 Mapping to a `~/Code/rex-ledger` `command` record (`~/Code/rex-ledger/docs/DESIGN.md`, data format v1; for the ledger side to implement, its schema is not final): `kind:"command"`, `id:"fleet.<run_id>.<host>"`, `ts` = `ts - duration_ms`, `dur_ms` = `duration_ms`, `exit` = `exit_code`, `cmd` = the shell-quoted argv from `run_start`, `host` = the remote host, `actor:"agent"`, `actor_src:"rex-fleet"`, plus extras `fleet_run`, `state`, `output_ref` that readers without them ignore. A ledger `snippet` can come from the tail 4000 bytes of the referenced output file.
 
 ### Safety
 
 - Empty or whitespace-only command: refuse (64). No terminal and no `--yes`: refuse (64). The confirm screen prints the exact argv and the host list.
-- No secrets on argv. A heuristic (`KEY=value`, secret-looking flags, bearer tokens, long token-like strings) puts a loud warning in the plan; it is a heuristic, not a guarantee. No stdin and no environment forwarding exist in v0 to carry secrets another way.
-- Host labels must match `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` before they are placed after `-S` or used as a filename (the same idea as abacus's `core.ValidHandoffHost`, which is Go and was not copied). Others are `skipped` with a sanitised stand-in label.
+- No secrets on argv. A heuristic (`KEY=value`, secret-looking flags, bearer tokens, long token-like strings) warns in `--dry` and refuses a real run unless `--allow-secret-args` is given, in which case flagged arguments are `<redacted>` in `run_start.cmd`; it is a heuristic, not a guarantee. No stdin and no environment forwarding exist in v0 to carry secrets another way.
+- Host labels must match `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` before they are placed after `-S` or used as a filename (the same idea as abacus's `core.ValidHandoffHost`, which is Go and was not copied). Others are `skipped` with a sanitised stand-in label that carries the host's position (`bad_label_rm (invalid label #2)`), so it can never collide with a real host. A label repeating an earlier one ignoring case is `skipped` (`duplicate_label`). Results are kept by position, not by label. A skipped host makes the exit code 2.
 - All text echoed to the terminal passes `sanitize`: escape sequences (CSI, OSC, DCS and friends) are stripped, remaining control characters and bidirectional overrides become `\xNN` or `\u{NNNN}`. Stored output files hold the captured text as data.
 - rex runs with a scrubbed environment: `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, the XDG variables and `REX_CONFIG`, `REX_HOME`, `REX_RUNTIME_DIR`. `REX_BLOCK`, `REX_SESSION`, `REX_CLIENT` and `REX_SERVER` are dropped so a call is never tied to the Rex session fleet happens to run in.
 
@@ -118,7 +121,7 @@ Researched in `~/.cache/fleet-research/` and the user's repos. Adopted means an 
 
 | Prior art | Adopted | Rejected, and why |
 | --- | --- | --- |
-| **rexboard** (`rexboard-snapshot.lua`) | A per-host snapshot guarded with `pcall`, so one failing host becomes an error entry, not a failed run; an explicit exclude list. | As a base: it is a Lua dashboard inside a config action, and `rex.servers()` and `rex.server(label)` depend on the client when called from config actions (the research notes), while a config action has 30 seconds to finish (docs l.867). The CLI route is the reliable one. |
+| **rexboard** (`rexboard-snapshot.lua`) | A per-host snapshot guarded with `pcall`, so one failing host becomes an error entry, not a failed run; an explicit exclude list. | As a base: it is a Lua dashboard inside a config action, and `rex.servers()` and `rex.server(label)` depend on the client when called from config actions (the research notes), while a config action has 30 seconds to finish (docs l.886, l.7729). The CLI route is the reliable one. |
 | **rex-agents `remote.lua`** | A fresh connection on every poll (a long-lived one does not recover after sleep or a network change; fleet makes new `rex` processes per call). A skip list for hosts that failed recently, as a possible later `--skip-recent`. Reporting `reachable` plus an error per host. | The transport: it runs through `rex do` (docs l.5975), which is the same 30-second config-action route. |
 | **grikomsn `universe` fleet skill** (`universe-fleet.md`) | Inventory first (here: Rex's own host list); never fan out probes that can hang on a login URL (here: one bounded `rex hosts check`, docs l.7333, and a `--timeout` on every call); dedupe by machine is noted, not built; "no stdin, don't push secrets"; kill only your own sessions (here: by id from `new --json`). | The ssh-first transport, the git-ignored `fleet.toml` inventory and the dotfile-sync tasks. fleet is Rex-only. |
 | **rex-rune cross-server relay design** (`rune-relay.md`) | Its warning that acting on host B as the user is a separate, stronger permission than controlling one window; fleet sticks to what `rex -S HOST ...` already allows the user to do. | The relay itself (its own conclusion was "don't build it yet"). |

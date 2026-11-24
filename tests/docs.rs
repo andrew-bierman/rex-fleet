@@ -127,6 +127,7 @@ fn design_cites_point_at_real_lines_of_the_cached_rex_docs() {
         (7277, "rex hosts list"),
         (7333, "rex hosts check"),
         (7351, "rex whoami"),
+        (5895, "rex ls"),
     ] {
         assert!(
             lines[n - 1].contains(needle),
@@ -134,4 +135,31 @@ fn design_cites_point_at_real_lines_of_the_cached_rex_docs() {
             lines[n - 1]
         );
     }
+}
+
+#[test]
+fn cites_for_the_30_second_limit_land_on_text_that_says_so() {
+    let Ok(docs) =
+        fs::read_to_string(std::env::var("HOME").unwrap() + "/.cache/rex-docs/llms-full.txt")
+    else {
+        eprintln!("SKIPPED: ~/.cache/rex-docs/llms-full.txt not present");
+        return;
+    };
+    let lines: Vec<&str> = docs.lines().collect();
+    let cite = regex::Regex::new(r"\bl\.(\d+)").unwrap();
+    let mut checked = 0;
+    for file in ["README.md", "docs/DESIGN.md"] {
+        for line in read(file).lines().filter(|l| l.contains("30 seconds")) {
+            for c in cite.captures_iter(line) {
+                let n: usize = c[1].parse().unwrap();
+                let near = &lines[n.saturating_sub(2)..(n + 1).min(lines.len())];
+                assert!(
+                    near.iter().any(|l| l.contains("30 seconds")),
+                    "{file}: `docs l.{n}` is cited for the 30 second limit but the lines there do not say it: {near:?}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 4, "expected several cites, found {checked}");
 }
