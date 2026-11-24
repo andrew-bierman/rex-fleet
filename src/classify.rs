@@ -1,0 +1,170 @@
+//! Turning the result of `rex wait` into what happened to the command.
+//!
+//! Rex docs, `rex wait` (`~/.cache/rex-docs/llms-full.txt` l.6763): the exit code of
+//! `rex wait` is the child's status, or 1 when the status is unknown or the block
+//! closed before the wait started. So the exit code alone cannot tell a command that
+//! exited 1 from a wait that timed out. The stdout JSON can: it is printed only when
+//! the child's exit status is known (OBSERVED, rex 0.1.0-preview.22).
+
+use crate::sanitize::{clean_line, truncate_chars};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The command finished with this status (`exit_code` in the JSON).
+    Exited(i32),
+    /// `--for` ran out; the command is still running.
+    Timeout,
+    /// The block or session went away while we waited (killed from outside).
+    Closed,
+    /// Anything else: the connection failed, rex failed, the output was not understood.
+    Transport(String),
+}
+
+pub fn classify(stdout: &str, stderr: &str, code: Option<i32>) -> Outcome {
+    if let Some(n) = exit_code_in(stdout) {
+        return Outcome::Exited(n);
+    }
+    if stderr.contains("wait timed out") {
+        return Outcome::Timeout;
+    }
+    if stderr.contains("block") && stderr.contains("closed") {
+        return Outcome::Closed;
+    }
+    Outcome::Transport(describe(stderr, code))
+}
+
+/// Why a `new` call failed: a server limit (`status=409 code=conflict`) or anything else.
+/// OBSERVED texts: "server already has its maximum of N sessions" and
+/// "limit reached: the server already has its maximum of N blocks".
+pub fn is_cap_error(stderr: &str) -> bool {
+    stderr.contains("status=409")
+        && (stderr.contains("maximum of") || stderr.contains("limit reached"))
+}
+
+/// One printable line describing a failed rex call.
+pub fn describe(stderr: &str, code: Option<i32>) -> String {
+    let first = stderr.lines().map(str::trim).find(|l| !l.is_empty());
+    let text = match (first, code) {
+        (Some(line), _) => line.to_string(),
+        (None, Some(c)) => format!("rex exited with status {c} and no message"),
+        (None, None) => "rex did not exit on its own".to_string(),
+    };
+    truncate_chars(&clean_line(&text), 300)
+}
+
+fn exit_code_in(stdout: &str) -> Option<i32> {
+    let trimmed = stdout.trim();
+    let parse = |s: &str| {
+        serde_json::from_str::<serde_json::Value>(s)
+            .ok()
+            .and_then(|v| v.get("exit_code")?.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+    };
+    parse(trimmed).or_else(|| {
+        trimmed
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .and_then(parse)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_zero_is_ok() {
+        assert_eq!(
+            classify("{\"exit_code\":0}\n", "", Some(0)),
+            Outcome::Exited(0)
+        );
+    }
+
+    #[test]
+    fn exit_seven_with_error_field() {
+        let out = "{\"exit_code\":7,\"error\":\"exit status 7\"}";
+        assert_eq!(
+            classify(out, "Error: exit status 7", Some(7)),
+            Outcome::Exited(7)
+        );
+    }
+
+    #[test]
+    fn command_exiting_one_is_not_a_timeout() {
+        let out = "{\"exit_code\":1,\"error\":\"exit status 1\"}";
+        assert_eq!(
+            classify(out, "Error: exit status 1", Some(1)),
+            Outcome::Exited(1)
+        );
+    }
+
+    #[test]
+    fn wait_timeout_has_no_json() {
+        let err = "Error: wait timed out after 2s: context deadline exceeded";
+        assert_eq!(classify("", err, Some(1)), Outcome::Timeout);
+    }
+
+    #[test]
+    fn closed_block() {
+        let err = "Error: block block:01a2...f68af4 closed";
+        assert_eq!(classify("", err, Some(1)), Outcome::Closed);
+    }
+
+    #[test]
+    fn connection_timeout_is_transport_not_a_wait_timeout() {
+        let err = "Error: timed out after 3s; increase --timeout";
+        assert!(
+            matches!(classify("", err, Some(1)), Outcome::Transport(m) if m.contains("timed out after 3s"))
+        );
+    }
+
+    #[test]
+    fn transport_cases() {
+        assert!(
+            matches!(classify("", "", None), Outcome::Transport(m) if m.contains("did not exit"))
+        );
+        assert!(
+            matches!(classify("", "", Some(9)), Outcome::Transport(m) if m.contains("status 9"))
+        );
+        assert!(
+            matches!(classify("not json", "dial tcp: refused\nmore", Some(1)), Outcome::Transport(m) if m == "dial tcp: refused")
+        );
+    }
+
+    #[test]
+    fn json_without_exit_code_is_not_a_result() {
+        assert!(matches!(
+            classify("{\"hosts\":[]}", "x", Some(1)),
+            Outcome::Transport(_)
+        ));
+    }
+
+    #[test]
+    fn transport_message_is_sanitised() {
+        let Outcome::Transport(m) = classify("", "\x1b]0;x\x07boom\x01", Some(1)) else {
+            panic!()
+        };
+        assert_eq!(m, "boom\\x01");
+    }
+
+    #[test]
+    fn json_on_last_line_after_noise() {
+        assert_eq!(
+            classify("noise\n{\"exit_code\":3}\n", "", Some(3)),
+            Outcome::Exited(3)
+        );
+    }
+
+    #[test]
+    fn cap_errors_from_both_observed_messages() {
+        let sessions = "Error: stream response \"control-2\" failed: server already has its maximum of 3 sessions; destroy one before creating another (status=409 code=conflict)";
+        let blocks = "Error: initial_windows[0]: limit reached: the server already has its maximum of 4 blocks; close one before creating another (status=409 code=conflict)";
+        assert!(is_cap_error(sessions));
+        assert!(is_cap_error(blocks));
+        assert!(!is_cap_error(
+            "Error: status=500 code=internal fork/exec failed"
+        ));
+        assert!(!is_cap_error("maximum of 3 sessions"));
+    }
+}
