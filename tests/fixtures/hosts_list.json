@@ -1,0 +1,11 @@
+{
+  "home": {"label": "", "endpoint": "unix:///run/user/1000/rex/server.sock", "this_machine": true, "reached": true},
+  "hosts": [
+    {"id": "host:1", "label": "alpha", "endpoints": ["alpha.example.ts.net"], "future_field": 1},
+    {"id": "host:2", "label": "bravo", "endpoints": ["bravo.example.ts.net"]},
+    {"id": "host:3", "label": "charlie", "endpoints": ["charlie.example.ts.net"]},
+    {"id": "host:4", "label": "delta", "endpoints": ["delta.example.ts.net"]},
+    {"id": "host:5", "label": "echo", "endpoints": ["echo.example.ts.net"]}
+  ],
+  "warnings": []
+}

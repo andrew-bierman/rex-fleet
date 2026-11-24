@@ -1,0 +1,10 @@
+{
+  "home": {
+    "label": "",
+    "endpoint": "unix:///run/user/1000/rex/server.sock",
+    "this_machine": true,
+    "reached": true
+  },
+  "hosts": [],
+  "warnings": []
+}
