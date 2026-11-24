@@ -163,3 +163,42 @@ fn cites_for_the_30_second_limit_land_on_text_that_says_so() {
     }
     assert!(checked >= 4, "expected several cites, found {checked}");
 }
+
+/// Learning: a cite whose line number exists is not a cite that says what is claimed
+/// (the 30 second limit was first cited at the start of the `rex.exec` section, not the
+/// sentence). Any README/DESIGN line that names exactly one `rex <command>` and exactly one
+/// `docs l.N` must land on a docs line that names that command.
+#[test]
+fn a_cite_beside_a_single_rex_command_lands_on_that_command() {
+    let Ok(docs) =
+        fs::read_to_string(std::env::var("HOME").unwrap() + "/.cache/rex-docs/llms-full.txt")
+    else {
+        eprintln!("SKIPPED: ~/.cache/rex-docs/llms-full.txt not present");
+        return;
+    };
+    let lines: Vec<&str> = docs.lines().collect();
+    let cmd = regex::Regex::new(
+        r"`(?:-S \S+ )?rex (?:-S \S+ )?(new|wait|capture|kill|ls|hosts list|hosts check|whoami)\b",
+    )
+    .unwrap();
+    let cite = regex::Regex::new(r"docs l\.(\d+)").unwrap();
+    let mut checked = 0;
+    for file in ["README.md", "docs/DESIGN.md"] {
+        for line in read(file).lines() {
+            let cmds: Vec<_> = cmd.captures_iter(line).collect();
+            let cites: Vec<_> = cite.captures_iter(line).collect();
+            if cmds.len() != 1 || cites.len() != 1 {
+                continue;
+            }
+            let n: usize = cites[0][1].parse().unwrap();
+            let want = format!("rex {}", &cmds[0][1]);
+            assert!(
+                lines[n - 1].contains(&want),
+                "{file}: `docs l.{n}` is cited for `{want}` but that line is: {}",
+                lines[n - 1]
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 6, "expected several single-command cites, found {checked}");
+}
