@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# A stand-in for `rex` used by the end-to-end tests (selected with FLEET_REX_BIN).
+#
+# - `rex hosts list|check` answer from fixture files, because this machine has no hosts.
+# - `rex -S LABEL ...` rewrites LABEL to a local test server's address (FLEET_SHIM_MAP,
+#   lines of "label unix:///path") and runs the REAL rex against it.
+# - Everything else goes to the real rex untouched.
+# - Every call is logged to FLEET_SHIM_CALLS as: ns-timestamp, host, subcommand, args.
+#
+# It never targets anything but the addresses in the map.
+real="${FLEET_SHIM_REAL_REX:-rex}"
+
+log() {
+  [ -n "${FLEET_SHIM_CALLS:-}" ] && printf '%s\t%s\t%s\t%s\n' "$(date +%s%N)" "$1" "$2" "$3" >> "$FLEET_SHIM_CALLS"
+  return 0
+}
+
+host=""
+pre=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) host="$2"; shift 2 ;;
+    --timeout) pre+=("$1" "$2"); shift 2 ;;
+    --autostart=*) pre+=("$1"); shift ;;
+    *) break ;;
+  esac
+done
+sub="${1:-}"
+
+if [ "$sub" = hosts ]; then
+  log "" "hosts ${2:-}" "$*"
+  case "${2:-}" in
+    list) cat "$FLEET_SHIM_HOSTS_LIST"; exit 0 ;;
+    check)
+      [ -n "${FLEET_SHIM_CHECK_DELAY:-}" ] && sleep "$FLEET_SHIM_CHECK_DELAY"
+      [ -n "${FLEET_SHIM_CHECK_STDERR:-}" ] && echo "$FLEET_SHIM_CHECK_STDERR" >&2
+      cat "$FLEET_SHIM_HOSTS_CHECK"
+      exit "${FLEET_SHIM_CHECK_RC:-0}"
+      ;;
+  esac
+  exit 0
+fi
+
+if [ -n "$host" ]; then
+  sock=$(awk -v h="$host" '$1 == h { print $2 }' "$FLEET_SHIM_MAP")
+  if [ -z "$sock" ]; then
+    echo "shim: host $host is not in the map" >&2
+    exit 2
+  fi
+  log "$host" "$sub" "$*"
+  if [ "$sub" = kill ]; then
+    "$real" -S "$sock" "${pre[@]}" "$@"
+    rc=$?
+    log "$host" "kill-done" "$*"
+    exit $rc
+  fi
+  exec "$real" -S "$sock" "${pre[@]}" "$@"
+fi
+
+log "" "$sub" "$*"
+exec "$real" "${pre[@]}" "$@"
