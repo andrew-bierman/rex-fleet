@@ -1,0 +1,5 @@
+//! rex-fleet: run one command on many Rex hosts and report what happened on each.
+
+pub mod sanitize;
+pub mod classify;
+pub mod result;
