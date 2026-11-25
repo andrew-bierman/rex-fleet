@@ -205,5 +205,8 @@ fn a_cite_beside_a_single_rex_command_lands_on_that_command() {
             checked += 1;
         }
     }
-    assert!(checked >= 6, "expected several single-command cites, found {checked}");
+    assert!(
+        checked >= 6,
+        "expected several single-command cites, found {checked}"
+    );
 }
