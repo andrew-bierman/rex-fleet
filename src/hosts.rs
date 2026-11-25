@@ -2,7 +2,7 @@
 //!
 //! `rex hosts list --json` here printed `{home, hosts, warnings}` (OBSERVED, empty list);
 //! the per-host fields follow `rex api describe hosts.list` (`label`, `endpoints`, ...).
-//! `rex hosts check --json` per-host fields were NOT OBSERVED (this machine has no
+//! `rex hosts check --json` per-host fields were NOT OBSERVED (the development machine has no
 //! hosts), so that parser accepts several plausible spellings and fails closed.
 
 use anyhow::{Result, bail};
