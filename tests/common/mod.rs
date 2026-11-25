@@ -2,7 +2,7 @@
 //!
 //! Nothing here touches the live Rex server or any remote host. Every session is
 //! created on an isolated server started under ~/.cache/rex-fleet/e2e and labelled
-//! "spike-rex-fleet"; each server is stopped and its directory deleted on drop.
+//! "fleet-test"; each server is stopped and its directory deleted on drop.
 #![allow(dead_code)]
 
 use std::fs;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-pub const LABEL: &str = "spike-rex-fleet";
+pub const LABEL: &str = "fleet-test";
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 pub fn rex_available() -> bool {

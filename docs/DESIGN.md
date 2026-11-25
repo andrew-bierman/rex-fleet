@@ -2,7 +2,7 @@
 
 Evidence labels used below. OBSERVED: seen on this machine against rex 0.1.0-preview.22 (API revision 19). DOCS: read in the cached Rex docs (`~/.cache/rex-docs/llms-full.txt`; "docs l.N" is a line number in that file). UNTESTED: no Rex server here has shown it. Every Rex command or API method named in backticks on this page carries its docs line on the same line.
 
-The plan this was built from is [PLAN.md](PLAN.md). The user-facing guide is the [README](../README.md).
+The user-facing guide is the [README](../README.md). The original v0 plan and a review write-up are kept in [history/](history/) for reference; they are not current docs.
 
 ## What it is for
 
@@ -106,7 +106,7 @@ Mapping to a `~/Code/rex-ledger` `command` record (`~/Code/rex-ledger/docs/DESIG
 
 ## Testing
 
-`mise run test` runs unit tests (classification table, argv construction, parsing, selection, sanitising, record size limits, concurrent writers, day rotation, exit-code matrix), CLI tests and a docs lint (every flag in the README, every `rex` command in this file cited). `mise run test:e2e` runs the real `fleet` binary against the real `rex` CLI on throwaway local servers started with `rex server run --listen unix://PATH --state-dir DIR --config EMPTY.lua --restore=false` (docs l.6878) and stopped with `rex -S unix://PATH server stop`. A shim (`tests/shim/fake-rex`, selected with `FLEET_REX_BIN`) answers `rex hosts list` and `rex hosts check` from fixtures, because this machine has no hosts, and rewrites `-S LABEL` to a local test server's socket for everything else. Sessions made by the tests are labelled `spike-rex-fleet` on those isolated servers only; the live server is never targeted. See the README's UNTESTED section for what this cannot cover.
+`mise run test` runs unit tests (classification table, argv construction, parsing, selection, sanitising, record size limits, concurrent writers, day rotation, exit-code matrix), CLI tests and a docs lint (every flag in the README, every `rex` command in this file cited). `mise run test:e2e` runs the real `fleet` binary against the real `rex` CLI on throwaway local servers started with `rex server run --listen unix://PATH --state-dir DIR --config EMPTY.lua --restore=false` (docs l.6878) and stopped with `rex -S unix://PATH server stop`. A shim (`tests/shim/fake-rex`, selected with `FLEET_REX_BIN`) answers `rex hosts list` and `rex hosts check` from fixtures, because this machine has no hosts, and rewrites `-S LABEL` to a local test server's socket for everything else. Sessions made by the tests are labelled `fleet-test` on those isolated servers only; the live server is never targeted. See the README's UNTESTED section for what this cannot cover.
 
 ## Later (design only)
 
@@ -144,3 +144,21 @@ Each has a conservative default; none blocks v0.
 7. `bash -c` only; a `--shell` flag is possible later.
 8. Secrets beyond a heuristic (a command read from a file, env var names). Default: none in v0.
 9. Does `rex -S LABEL` accept the label printed by `hosts list` for every host, and does a remote need `--autostart` for first contact? UNTESTED; fleet always passes `--autostart=false`.
+
+## Rex docs used
+
+Line numbers refer to a cached copy of the Rex docs "llms-full" page (<https://www.superlogical.com/rex/docs/>) at `~/.cache/rex-docs/llms-full.txt`. The docs tests skip their line checks when that file is absent.
+
+| Used for | Rex docs section |
+| --- | --- |
+| Create a terminal block with a command | `rex new`, docs l.5882 (`--json`, `--keep-open`) |
+| Wait for it and get the exit status | `rex wait`, docs l.6763 |
+| Read its output | `rex capture`, docs l.6070 (`--trim`, `--unwrap`) |
+| Clean up | `rex kill`, docs l.6096 |
+| Host list | `rex hosts list`, docs l.7277 |
+| Reachability | `rex hosts check`, docs l.7333 (statuses `reachable`, `not reachable from here`, `down`) |
+| List sessions (orphan recovery) | `rex ls`, docs l.5895 (`--json`) |
+| Version and API revision | `rex whoami`, docs l.7351 |
+| `-S`, `--timeout`, `--autostart` | Global options, docs l.7587 |
+| Server caps | `rex server run`, docs l.6878 (caps at l.6906) |
+| Why not a config action | A Lua action running `rex.exec` has 30 seconds to finish (docs l.886, l.7729); a terminal block has no such limit |

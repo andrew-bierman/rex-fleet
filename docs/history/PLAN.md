@@ -127,7 +127,7 @@ out/<run_id>/<host>.txt        captured output (mode 0600), referenced by output
 `run_start`:
 
 ```json
-{"v":1,"kind":"run_start","source":"rex-fleet","ts":1795499300000,"run_id":"01JD...","host_machine":"nzxt","user":"andrew",
+{"v":1,"kind":"run_start","source":"rex-fleet","ts":1795499300000,"run_id":"01JD...","host_machine":"host-1","user":"alice",
  "cmd":["bash","-c","uptime"],"cmd_trunc":false,"hosts_selected":["a","b","c"],"parallel":8,"timeout_ms":60000,"keep_panes":false,"fleet_version":"0.1.0"}
 ```
 

@@ -675,7 +675,7 @@ fn when_orphans_cannot_be_listed_the_summary_says_what_to_run_by_hand() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stdout.contains("WARNING: alpha"), "{stdout}");
     assert!(
-        stdout.contains("rex -S alpha ls") && stdout.contains("spike-rex-fleet"),
+        stdout.contains("rex -S alpha ls") && stdout.contains("fleet-test"),
         "{stdout}"
     );
     assert!(lab.event("alpha")["orphan_warning"].is_string());
