@@ -49,9 +49,8 @@ fn readme_has_the_required_sections() {
         "### Exit codes",
         "## Configuration",
         "## How it works",
-        "## Limitations",
-        "## Untested",
-        "## Manual one-host trial",
+        "## Limitations and what is untested",
+        "### Manual one-host trial",
         "## Related projects",
         "## License",
     ] {
