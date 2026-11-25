@@ -164,3 +164,7 @@ Line numbers refer to the cached copy at `~/.cache/rex-docs/llms-full.txt` (the 
 | `-S`, `--timeout`, `--autostart` | Global options, docs l.7587 |
 | Server caps | `rex server run`, docs l.6878 (caps at l.6906) |
 | Why not a config action | A Lua action running `rex.exec` has 30 seconds to finish (docs l.886, l.7729); a terminal block has no such limit |
+
+## License
+
+GPL-3.0-only (SPDX: `GPL-3.0-only`). See [LICENSE](LICENSE).
