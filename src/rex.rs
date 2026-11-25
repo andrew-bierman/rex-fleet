@@ -2,7 +2,7 @@
 //!
 //! Every call is an argv list (never a shell string) with a short `--timeout` and
 //! `--autostart=false`, so a fleet run can neither hang on a dead host nor start a
-//! server on one. Docs cites are to `~/.cache/rex-docs/llms-full.txt` line numbers.
+//! server on one. Docs cites are line numbers in the plain-text export of the public Rex docs (see docs/DESIGN.md).
 //! Global options `-S`, `--timeout`, `--autostart`: l.7587.
 
 use std::collections::BTreeMap;

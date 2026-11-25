@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A stand-in for `rex` used by the end-to-end tests (selected with FLEET_REX_BIN).
 #
-# - `rex hosts list|check` answer from fixture files, because this machine has no hosts.
+# - `rex hosts list|check` answer from fixture files, because the test setup has no hosts.
 # - `rex -S LABEL ...` rewrites LABEL to a local test server's address (FLEET_SHIM_MAP,
 #   lines of "label unix:///path") and runs the REAL rex against it.
 # - Everything else goes to the real rex untouched.

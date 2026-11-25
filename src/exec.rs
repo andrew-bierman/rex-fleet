@@ -85,7 +85,7 @@ async fn kill_session(ctx: &Ctx, host: &str, session: &str) -> Result<(), String
 /// After a `new` that failed, timed out or returned something unreadable, the server may
 /// still have created the session, and fleet was never given its id. Find sessions on that
 /// host carrying this run's label that fleet does not know, and kill them. The label is
-/// `fleet-<random>` per run, so this cannot reach another run's or the user's sessions
+/// `fleet-<random>` per run, so this cannot reach another run's or a person's sessions
 /// (a `FLEET_SESSION_LABEL` override is the caller's responsibility). If the host cannot be
 /// asked or a kill fails, say so, with the commands to finish the job by hand.
 async fn recover_orphans(ctx: &Ctx, host: &str, expired: bool, res: &mut HostResult) {

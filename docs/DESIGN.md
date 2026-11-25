@@ -1,14 +1,14 @@
 # rex-fleet design
 
-Evidence labels used below. OBSERVED: seen on this machine against rex 0.1.0-preview.22 (API revision 19). DOCS: read in the cached Rex docs (`~/.cache/rex-docs/llms-full.txt`; "docs l.N" is a line number in that file). UNTESTED: no Rex server here has shown it. Every Rex command or API method named in backticks on this page carries its docs line on the same line.
+Evidence labels used below. OBSERVED: seen on a local machine with no remote hosts, against rex 0.1.0-preview.22 (API revision 19). DOCS: read in the public Rex docs (<https://www.superlogical.com/rex/docs/>); "docs l.N" is a line number in the page's plain-text export (`llms-full.txt`) as fetched in November 2026. UNTESTED: no Rex server has shown it. Every Rex command or API method named in backticks on this page carries its docs line on the same line. Line numbers move when the docs change, and they cannot be checked without a saved copy of that export; see [Rex docs used](#rex-docs-used).
 
-The user-facing guide is the [README](../README.md). The original v0 plan and a review write-up are kept in [history/](history/) for reference; they are not current docs.
+The user-facing guide is the [README](../README.md). A write-up of the first review round is kept in [history/](history/) for reference; it is not current docs.
 
 ## What it is for
 
-Run one command on a chosen set of the user's own Rex hosts, and get one clear result per host without a dead host stalling the run or a session being left behind. Hosts, reachability and transport all come from Rex: Rex's Tailscale support is the transport, so there is no SSH layer and no inventory file.
+Run one command on a chosen set of your own Rex hosts, and get one clear result per host without a dead host stalling the run or a session being left behind. Hosts, reachability and transport all come from Rex: Rex's Tailscale support is the transport, so there is no SSH layer and no inventory file.
 
-Rex has no remote-exec primitive in config: a Lua action's `rex.exec` has 30 seconds to finish (docs l.886, l.7729), and the research notes say it runs locally. The supported way to run something on a host is a terminal block there, driven from the CLI with `-S`. That is what `fleet` does.
+Rex has no remote-exec primitive in config: a Lua action's `rex.exec` has 30 seconds to finish (docs l.886, l.7729), and it runs locally, not on a remote host (from the design research; not re-tested). The supported way to run something on a host is a terminal block there, driven from the CLI with `-S`. That is what `fleet` does.
 
 ## Flow
 
@@ -46,10 +46,10 @@ Rex commands and where the docs describe them:
 
 | Decision | Why |
 | --- | --- |
-| Rust, single binary, edition 2024, toolchain pinned in `mise.toml` | Same stack as `~/Code/rex-rune/tui` (anyhow, serde, serde_json, edition 2024, mise-managed Rust). Go (as in abacus) was acceptable but there was no reason to leave the user's main stack. |
+| Rust, single binary, edition 2024, toolchain pinned in `mise.toml` | Same stack as the author's other Rex tooling (rex-rune's terminal UI: anyhow, serde, serde_json, edition 2024, mise-managed Rust). Go (as in abacus) was acceptable but there was no reason to switch stacks. |
 | The `rex` CLI is the transport, wrapped in one module (`src/rex.rs`) | Rex is preview software and flags may change; one place builds argv. Calls are argv lists, never shell strings. `FLEET_REX_BIN` swaps the binary so tests can use a shim. |
 | Session ids, never labels | Duplicate session labels are allowed and make label targets "ambiguous" (OBSERVED). The label `fleet-<random>` is informational. |
-| The user's command is wrapped as `bash -c` only when it is a single string with whitespace | Rex runs commands directly (OBSERVED). Several arguments pass through exactly. `--dry` shows the real argv. Needs `bash` on the target (UNTESTED remotely). |
+| The command is wrapped as `bash -c` only when it is a single string with whitespace | Rex runs commands directly (OBSERVED). Several arguments pass through exactly. `--dry` shows the real argv. Needs `bash` on the target (UNTESTED remotely). |
 | Classify by the presence of the `wait` JSON, not by exit code | A command that exits 1 and a wait that timed out both exit 1 (OBSERVED, docs l.6763). See the table below. |
 | One reachability check, fail closed | `rex hosts check` is concurrent and bounded (docs l.7333). The per-host JSON was not observed, so the parser is tolerant and anything unreadable marks every host unreachable instead of running blind. |
 | Dry run writes nothing | A dry run is not a run; no phantom records in the ledger. |
@@ -92,32 +92,32 @@ out/<run_id>/<host>.txt        captured output, referenced by output_ref (relati
 
 Each line is one JSON object written with a single `write(2)` to an `O_APPEND` file and kept under 4 KiB (the command is cut to 2000 bytes first, then error text, then the host list, which sets `hosts_selected_trunc`). Common fields: `v` (1), `kind`, `source` (`rex-fleet`), `ts` (epoch ms), `run_id` (a ULID), `host_machine`. Readers ignore unknown fields and kinds; fleet only adds fields and bumps `v` for a breaking change.
 
-`host_event` (`event: "finished"`, one per host): `host`, `state` (`ok|failed|unreachable|timeout|skipped`), `exit_code` (null unless the child's status is known), `duration_ms` (from just before `new` to just after `wait` returns), `output_ref`, `output_bytes`, `truncated`, `scrollback_possibly_dropped`, `error` (one sanitised line under 300 characters), `error_kind`, `session`, `block`, `killed`, `kill_error`. `orphans_killed` (ids found by label and killed after a `new` that did not return cleanly), `orphan_warning`. `error_kind` values: `unreachable`, `check_unparsed`, `check_failed`, `not_checked`, `invalid_label`, `duplicate_label`, `transport`, `protocol`, `cap`, `closed`, `timeout`, `capture`, `store`, `interrupted`, `internal`. The non-terminal events `spawned` and `cleaned_up` that the plan allowed are not emitted in v0.
+`host_event` (`event: "finished"`, one per host): `host`, `state` (`ok|failed|unreachable|timeout|skipped`), `exit_code` (null unless the child's status is known), `duration_ms` (from just before `new` to just after `wait` returns), `output_ref`, `output_bytes`, `truncated`, `scrollback_possibly_dropped`, `error` (one sanitised line under 300 characters), `error_kind`, `session`, `block`, `killed`, `kill_error`. `orphans_killed` (ids found by label and killed after a `new` that did not return cleanly), `orphan_warning`. `error_kind` values: `unreachable`, `check_unparsed`, `check_failed`, `not_checked`, `invalid_label`, `duplicate_label`, `transport`, `protocol`, `cap`, `closed`, `timeout`, `capture`, `store`, `interrupted`, `internal`. The non-terminal events `spawned` and `cleaned_up` are not emitted in v0.
 
-Mapping to a `~/Code/rex-ledger` `command` record (`~/Code/rex-ledger/docs/DESIGN.md`, data format v1; for the ledger side to implement, its schema is not final): `kind:"command"`, `id:"fleet.<run_id>.<host>"`, `ts` = `ts - duration_ms`, `dur_ms` = `duration_ms`, `exit` = `exit_code`, `cmd` = the shell-quoted argv from `run_start`, `host` = the remote host, `actor:"agent"`, `actor_src:"rex-fleet"`, plus extras `fleet_run`, `state`, `output_ref` that readers without them ignore. A ledger `snippet` can come from the tail 4000 bytes of the referenced output file.
+Mapping to a [rex-ledger](https://github.com/andrew-bierman/rex-ledger) `command` record (its `docs/DESIGN.md`, data format v1; for the ledger side to implement, its schema is not final): `kind:"command"`, `id:"fleet.<run_id>.<host>"`, `ts` = `ts - duration_ms`, `dur_ms` = `duration_ms`, `exit` = `exit_code`, `cmd` = the shell-quoted argv from `run_start`, `host` = the remote host, `actor:"agent"`, `actor_src:"rex-fleet"`, plus extras `fleet_run`, `state`, `output_ref` that readers without them ignore. A ledger `snippet` can come from the tail 4000 bytes of the referenced output file.
 
 ### Safety
 
 - Empty or whitespace-only command: refuse (64). No terminal and no `--yes`: refuse (64). The confirm screen prints the exact argv and the host list.
 - No secrets on argv. A heuristic (`KEY=value`, secret-looking flags, bearer tokens, long token-like strings) warns in `--dry` and refuses a real run unless `--allow-secret-args` is given, in which case flagged arguments are `<redacted>` in `run_start.cmd`; it is a heuristic, not a guarantee. No stdin and no environment forwarding exist in v0 to carry secrets another way.
-- Host labels must match `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` before they are placed after `-S` or used as a filename (the same idea as abacus's `core.ValidHandoffHost`, which is Go and was not copied). Others are `skipped` with a sanitised stand-in label that carries the host's position (`bad_label_rm (invalid label #2)`), so it can never collide with a real host. A label repeating an earlier one ignoring case is `skipped` (`duplicate_label`). Results are kept by position, not by label. A skipped host makes the exit code 2.
+- Host labels must match `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` before they are placed after `-S` or used as a filename (the same idea as `core.ValidHandoffHost` in the abacus project, which is Go and was not copied). Others are `skipped` with a sanitised stand-in label that carries the host's position (`bad_label_rm (invalid label #2)`), so it can never collide with a real host. A label repeating an earlier one ignoring case is `skipped` (`duplicate_label`). Results are kept by position, not by label. A skipped host makes the exit code 2.
 - All text echoed to the terminal passes `sanitize`: escape sequences (CSI, OSC, DCS and friends) are stripped, remaining control characters and bidirectional overrides become `\xNN` or `\u{NNNN}`. Stored output files hold the captured text as data.
 - rex runs with a scrubbed environment: `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, the XDG variables and `REX_CONFIG`, `REX_HOME`, `REX_RUNTIME_DIR`. `REX_BLOCK`, `REX_SESSION`, `REX_CLIENT` and `REX_SERVER` are dropped so a call is never tied to the Rex session fleet happens to run in.
 
 ## Testing
 
-`mise run test` runs unit tests (classification table, argv construction, parsing, selection, sanitising, record size limits, concurrent writers, day rotation, exit-code matrix), CLI tests and a docs lint (every flag in the README, every `rex` command in this file cited). `mise run test:e2e` runs the real `fleet` binary against the real `rex` CLI on throwaway local servers started with `rex server run --listen unix://PATH --state-dir DIR --config EMPTY.lua --restore=false` (docs l.6878) and stopped with `rex -S unix://PATH server stop`. A shim (`tests/shim/fake-rex`, selected with `FLEET_REX_BIN`) answers `rex hosts list` and `rex hosts check` from fixtures, because this machine has no hosts, and rewrites `-S LABEL` to a local test server's socket for everything else. Sessions made by the tests are labelled `fleet-test` on those isolated servers only; the live server is never targeted. See the README's UNTESTED section for what this cannot cover.
+`mise run test` runs unit tests (classification table, argv construction, parsing, selection, sanitising, record size limits, concurrent writers, day rotation, exit-code matrix), CLI tests and a docs lint (every flag in the README, every `rex` command in this file cited). `mise run test:e2e` runs the real `fleet` binary against the real `rex` CLI on throwaway local servers started with `rex server run --listen unix://PATH --state-dir DIR --config EMPTY.lua --restore=false` (docs l.6878) and stopped with `rex -S unix://PATH server stop`. A shim (`tests/shim/fake-rex`, selected with `FLEET_REX_BIN`) answers `rex hosts list` and `rex hosts check` from fixtures, because the test setup has no real hosts, and rewrites `-S LABEL` to a local test server's socket for everything else. Sessions made by the tests are labelled `fleet-test` on those isolated servers only; the live server is never targeted. See the README's UNTESTED section for what this cannot cover.
 
 ## Later (design only)
 
-- **Live per-host panes.** One labelled pane per host streaming output as it happens: `rex split` (docs l.5941) or `rex new --window` (docs l.5882) on each host, with `rex events -s SESSION` for block events (docs l.6740; block events need `-s`). Not built: it needs a client that shows panes, and it changes cleanup (the user may close a pane).
+- **Live per-host panes.** One labelled pane per host streaming output as it happens: `rex split` (docs l.5941) or `rex new --window` (docs l.5882) on each host, with `rex events -s SESSION` for block events (docs l.6740; block events need `-s`). Not built: it needs a client that shows panes, and it changes cleanup (a person may close a pane).
 - **`fleet status` and `fleet show RUN_ID`.** Read the JSONL back.
 - **`--skip-recent`.** Skip hosts that failed in the last N minutes, from the state directory (idea from rex-agents, below).
-- **Fleet ops dashboard.** The user described "fleet ops as an agent dashboard, different from the notifications Rex shows natively". That reads as a live view of which agents and commands run on which machines, which overlaps rex-agents and rexboard rather than a command runner. It is recorded as an open question and treated as design-only: the records are shaped (one line per host event, versioned, append-only) so a dashboard or the ledger can read them later.
+- **Fleet ops dashboard.** An idea raised early on was "fleet ops as an agent dashboard, different from the notifications Rex shows natively". That reads as a live view of which agents and commands run on which machines, which overlaps rex-agents and rexboard rather than a command runner. It is recorded as an open question and treated as design-only: the records are shaped (one line per host event, versioned, append-only) so a dashboard or the ledger can read them later.
 
 ## Prior art and libraries
 
-Researched in `~/.cache/fleet-research/` and the user's repos. Adopted means an idea or behaviour used here; rejected means not used as a base, with the reason.
+Researched from public projects and the author's other Rex repos. Adopted means an idea or behaviour used here; rejected means not used as a base, with the reason.
 
 | Prior art | Adopted | Rejected, and why |
 | --- | --- | --- |
@@ -125,8 +125,8 @@ Researched in `~/.cache/fleet-research/` and the user's repos. Adopted means an 
 | **rex-agents `remote.lua`** | A fresh connection on every poll (a long-lived one does not recover after sleep or a network change; fleet makes new `rex` processes per call). A skip list for hosts that failed recently, as a possible later `--skip-recent`. Reporting `reachable` plus an error per host. | The transport: it runs through `rex do` (docs l.5975), which is the same 30-second config-action route. |
 | **grikomsn `universe` fleet skill** (`universe-fleet.md`) | Inventory first (here: Rex's own host list); never fan out probes that can hang on a login URL (here: one bounded `rex hosts check`, docs l.7333, and a `--timeout` on every call); dedupe by machine is noted, not built; "no stdin, don't push secrets"; kill only your own sessions (here: by id from `new --json`). | The ssh-first transport, the git-ignored `fleet.toml` inventory and the dotfile-sync tasks. fleet is Rex-only. |
 | **rex-rune cross-server relay design** (`rune-relay.md`) | Its warning that acting on host B as the user is a separate, stronger permission than controlling one window; fleet sticks to what `rex -S HOST ...` already allows the user to do. | The relay itself (its own conclusion was "don't build it yet"). |
-| **pyinfra, ClusterShell, GNU parallel** | Delegable for semantics only: plan first like pyinfra's `--dry`; node-set globbing like ClusterShell's `-w` (here `--hosts` globs); bounded `-j` and grouped output like parallel's `-j` and `--group` (here `--parallel` and per-host output). | As tools for Rex hosts: they speak SSH, and the user's hosts are reached over Rex's Tailscale transport, not SSH. Using them would add a second, unmanaged credential path and could not create or kill Rex sessions. |
-| **abacus read-only rex adapter** (`~/Code/abacus/internal/rex/argv.go`) | Safety conventions: argv-only construction, `--autostart=false`, validated host labels, a read-only posture where possible. | Code reuse: it is Go. |
+| **pyinfra, ClusterShell, GNU parallel** | Delegable for semantics only: plan first like pyinfra's `--dry`; node-set globbing like ClusterShell's `-w` (here `--hosts` globs); bounded `-j` and grouped output like parallel's `-j` and `--group` (here `--parallel` and per-host output). | As tools for Rex hosts: they speak SSH, and the hosts are reached over Rex's Tailscale transport, not SSH. Using them would add a second, unmanaged credential path and could not create or kill Rex sessions. |
+| **abacus read-only rex adapter** (`internal/rex/argv.go` in the abacus project) | Safety conventions: argv-only construction, `--autostart=false`, validated host labels, a read-only posture where possible. | Code reuse: it is Go. |
 | **rex-ledger data format** | Version field, `kind`, ignore-unknown, per-day files, one atomic append per line, small lines. | Writing into the ledger's directory (its schema is not final). |
 
 Crates (all maintained, none hand-rolled in their place): `clap` (arguments and help; usage errors remapped to exit 64), `tokio` and `tokio-util` (processes, timeouts, signals, `CancellationToken`), `serde` and `serde_json` (JSON in and out), `anyhow` (errors), `comfy-table` (summary table), `directories` (XDG state path), `globset` (host globs, case-insensitive), `humantime` and `bytesize` (durations and sizes), `regex` (secrets heuristic), `shlex` (quoting the command for display), `ulid` (time-sortable run ids), `chrono` (local-date file rotation), `gethostname`. Dev: `tempfile`, `libc` (sending signals to the child in tests).
@@ -138,7 +138,7 @@ Each has a conservative default; none blocks v0.
 1. Is the "fleet ops dashboard" the same thing as this runner? Default: no; design-only above.
 2. The exact per-host JSON of `rex hosts check --json` (docs l.7333; UNTESTED). Default: tolerant parser plus fail-closed; the manual trial in the README replaces the invented fixture with real output.
 3. Real `rex hosts check` latency against down hosts (docs l.7333: up to `--timeout` each, in parallel). Default `--check-timeout 5s`.
-4. Does the user's real fleet live on another machine whose Rex has the host list? This machine's is empty. Default: fleet uses the local Rex's list; a `--via LABEL` option only if asked.
+4. Does a real fleet live on another machine whose Rex has the host list? The development machine's list is empty. Default: fleet uses the local Rex's list; a `--via LABEL` option only if asked.
 5. Should the ledger ingest fleet's JSONL directly? Default: fleet writes only its own directory.
 6. Exit code when every host is skipped: 64 with a message.
 7. `bash -c` only; a `--shell` flag is possible later.
@@ -147,7 +147,7 @@ Each has a conservative default; none blocks v0.
 
 ## Rex docs used
 
-Line numbers refer to a cached copy of the Rex docs "llms-full" page (<https://www.superlogical.com/rex/docs/>) at `~/.cache/rex-docs/llms-full.txt`. The docs tests skip their line checks when that file is absent.
+Line numbers refer to the plain-text export (`llms-full.txt`) of the public Rex docs (<https://www.superlogical.com/rex/docs/>), as fetched in November 2026. The page has no stable line numbers, so find each entry by the command name. The docs tests check these cites only when they find a saved copy of that export (see `tests/docs.rs`); on any other machine, including CI, those line checks are skipped, so the cites are unverified there.
 
 | Used for | Rex docs section |
 | --- | --- |

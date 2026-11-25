@@ -1,6 +1,6 @@
 //! End-to-end: the real `fleet` binary, the real `rex` CLI, throwaway local Rex servers.
 //! Only the host list and the reachability check come from fixtures (the shim), because
-//! this machine has no remote hosts. Anything over Tailscale is not covered here.
+//! the test machine has no remote hosts. Anything over Tailscale is not covered here.
 
 mod common;
 

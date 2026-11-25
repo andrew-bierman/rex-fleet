@@ -1,6 +1,6 @@
 //! Turning the result of `rex wait` into what happened to the command.
 //!
-//! Rex docs, `rex wait` (`~/.cache/rex-docs/llms-full.txt` l.6763): the exit code of
+//! Rex docs, `rex wait` (`rex-docs` export l.6763): the exit code of
 //! `rex wait` is the child's status, or 1 when the status is unknown or the block
 //! closed before the wait started. So the exit code alone cannot tell a command that
 //! exited 1 from a wait that timed out. The stdout JSON can: it is printed only when
