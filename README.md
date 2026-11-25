@@ -158,7 +158,7 @@ Tested by running it: unit tests for classification, parsing, selection, sanitis
 
 ### Manual one-host trial
 
-Not yet run. No agent has run this. It creates one session on one real machine of yours, and the remote path stays untested until you do.
+**MANUAL. Not yet run.** No agent has run this. It creates one session on one real machine of yours, and the remote path stays untested until you do.
 
 1. Build and note `fleet --version`.
 2. Read-only: `rex hosts list --json` and `rex hosts check --json`. Save the raw check output as `tests/fixtures/hosts_check_real.json` (redact hostnames) so the parser fixture matches reality. If you have a host that is down, time `rex hosts check` with it.
