@@ -42,13 +42,18 @@ fn readme_documents_every_flag() {
 fn readme_has_the_required_sections() {
     let readme = read("README.md");
     for needle in [
+        "## Why",
         "## Install",
-        "## Usage",
-        "## Exit codes",
-        "## Honest limits",
-        "## UNTESTED",
+        "## Quick start",
+        "## Commands and flags",
+        "### Exit codes",
+        "## Configuration",
+        "## How it works",
+        "## Limitations",
+        "## Untested",
         "## Manual one-host trial",
-        "## Rex docs used",
+        "## Related projects",
+        "## License",
     ] {
         assert!(readme.contains(needle), "README is missing {needle:?}");
     }
