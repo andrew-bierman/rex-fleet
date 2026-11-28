@@ -1,17 +1,17 @@
 //! Reading the host list and the reachability check, tolerantly.
 //!
-//! `rex hosts list --json` here printed `{home, hosts, warnings}` (OBSERVED, empty list);
-//! the per-host fields follow `rex api describe hosts.list` (`label`, `endpoints`, ...).
-//! `rex hosts check --json` per-host fields were NOT OBSERVED (the development machine has no
-//! hosts), so that parser accepts several plausible spellings and fails closed.
+//! `rex hosts list --json` wraps registry entries in `hosts[].host`.
+//! Flat rows from `rex api describe hosts.list` are also accepted.
+//! Reachability uses the per-host status from `rex hosts check --json`.
 
 use anyhow::{Result, bail};
 use globset::GlobBuilder;
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct HostEntry {
+    #[serde(default)]
     pub label: String,
 }
 
@@ -21,10 +21,11 @@ struct HostsList {
     hosts: Option<Vec<HostRow>>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct HostRow {
-    #[serde(default)]
-    label: String,
+    #[serde(flatten)]
+    flat: HostEntry,
+    host: Option<HostEntry>,
 }
 
 pub fn parse_hosts_list(json: &str) -> Result<Vec<HostEntry>> {
@@ -34,8 +35,8 @@ pub fn parse_hosts_list(json: &str) -> Result<Vec<HostEntry>> {
         .hosts
         .unwrap_or_default()
         .into_iter()
+        .map(|h| h.host.unwrap_or(h.flat))
         .filter(|h| !h.label.is_empty())
-        .map(|h| HostEntry { label: h.label })
         .collect())
 }
 
@@ -172,6 +173,13 @@ mod tests {
         let hosts = parse_hosts_list(json).unwrap();
         let labels: Vec<_> = hosts.iter().map(|h| h.label.as_str()).collect();
         assert_eq!(labels, ["alpha", "bravo", "charlie", "delta", "echo"]);
+    }
+
+    #[test]
+    fn lists_wrapped_registry_hosts() {
+        let json = include_str!("../tests/fixtures/hosts_list_registry.json");
+        let hosts = parse_hosts_list(json).unwrap();
+        assert_eq!(hosts, entries(&["example-host"]));
     }
 
     #[test]

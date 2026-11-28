@@ -11,4 +11,4 @@
 
 ## Fixtures
 
-`fixtures/hosts_list_empty.json` is real output from a machine with no Rex hosts. `fixtures/hosts_list.json` has invented host rows (see its `_note`): the per-host fields follow `rex api describe hosts.list`, the wrapper was seen only for an empty list. `fixtures/hosts_check_mixed.json` is an invented shape (see its `_note`): the per-host fields of `rex hosts check --json` were never observed. Replace it with `hosts_check_real.json` after the manual trial in the README.
+`fixtures/hosts_list_empty.json` records an empty Rex registry. `fixtures/hosts_list_registry.json` reproduces the nested shape observed during a one-host trial with synthetic host details. `fixtures/hosts_list.json` exercises flat rows from the Rex API schema. `fixtures/hosts_check_mixed.json` covers synthetic reachable and failure statuses.
