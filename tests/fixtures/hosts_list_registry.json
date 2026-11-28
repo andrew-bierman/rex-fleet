@@ -1,0 +1,11 @@
+{
+  "home": {},
+  "hosts": [
+    {
+      "from": "local",
+      "held": false,
+      "host": { "label": "example-host", "endpoints": ["https://host.example.invalid"] }
+    }
+  ],
+  "warnings": []
+}
