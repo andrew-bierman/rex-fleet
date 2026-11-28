@@ -13,7 +13,10 @@ run = "mkdir -p \"$TMPDIR\" && cargo build --locked --release --bin fleet"
 [tasks.install]
 description = "Build and copy fleet to $PREFIX/bin (default ~/.local/bin)"
 depends = ["build"]
-run = "install -Dm755 \"$CARGO_TARGET_DIR/release/fleet\" \"${PREFIX:-$HOME/.local}/bin/fleet\""
+run = '''
+bin_dir="${PREFIX:-$HOME/.local}/bin"
+mkdir -p "$bin_dir" && install -m 755 "$CARGO_TARGET_DIR/release/fleet" "$bin_dir/fleet"
+'''
 
 [tasks.test]
 description = "Unit, CLI and docs tests (no Rex server needed)"
