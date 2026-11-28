@@ -51,7 +51,7 @@ Rex commands and where the docs describe them:
 | Session ids, never labels | Duplicate session labels are allowed and make label targets "ambiguous" (OBSERVED). The label `fleet-<random>` is informational. |
 | The command is wrapped as `bash -c` only when it is a single string with whitespace | Rex runs commands directly (OBSERVED). Several arguments pass through exactly. `--dry` shows the real argv. Needs `bash` on the target (UNTESTED remotely). |
 | Classify by the presence of the `wait` JSON, not by exit code | A command that exits 1 and a wait that timed out both exit 1 (OBSERVED, docs l.6763). See the table below. |
-| One reachability check, fail closed | `rex hosts check` is concurrent and bounded (docs l.7333). The per-host JSON was not observed, so the parser is tolerant and anything unreadable marks every host unreachable instead of running blind. |
+| One reachability check, fail closed | `rex hosts check` is concurrent and bounded (docs l.7333). A one-host trial returned a labeled row with `status: "reachable"`. Unreadable output still marks every host unreachable. |
 | Dry run writes nothing | A dry run is not a run; no phantom records in the ledger. |
 | Output is capped by fleet, after capture, keeping the tail | Capture has no size flag, a 5,000,001-byte line came back whole, and scrollback silently drops the oldest lines (95,714 of 200,000 kept; docs say about 64 MiB or 100k lines). |
 | A timed-out command is always killed, even with `--keep-panes` | Its command is still running; leaving it leaks a session against the server cap. Ctrl-C likewise kills everything still running. |
@@ -136,7 +136,7 @@ Crates (all maintained, none hand-rolled in their place): `clap` (arguments and 
 Each has a conservative default; none blocks v0.
 
 1. Is the "fleet ops dashboard" the same thing as this runner? Default: no; design-only above.
-2. The exact per-host JSON of `rex hosts check --json` (docs l.7333; UNTESTED). Default: tolerant parser plus fail-closed; the manual trial in the README replaces the invented fixture with real output.
+2. The failing states in `rex hosts check --json` (docs l.7333; UNTESTED on real hosts). The reachable row was observed during the one-host trial. Tests cover the remaining status shapes with fixtures.
 3. Real `rex hosts check` latency against down hosts (docs l.7333: up to `--timeout` each, in parallel). Default `--check-timeout 5s`.
 4. Does a real fleet live on another machine whose Rex has the host list? The development machine's list is empty. Default: fleet uses the local Rex's list; a `--via LABEL` option only if asked.
 5. Should the ledger ingest fleet's JSONL directly? Default: fleet writes only its own directory.
