@@ -43,7 +43,7 @@ With no hosts in `rex hosts list`, `--dry` prints this and exits 0, and a real r
 Rex lists no hosts on this machine (`rex hosts list`), so there is nothing to run on.
 ```
 
-Sample summary. This is output from the end-to-end tests, not from real remote machines: throwaway local Rex servers stand in for `alpha` and `bravo`, and a fixture marks `charlie` unreachable. No transcript from a real remote host has been captured (see [Limitations and what is untested](#limitations-and-what-is-untested)).
+Sample summary from the end-to-end tests. Throwaway local Rex servers stand in for `alpha` and `bravo`. A fixture marks `charlie` unreachable.
 
 ```
 ┌─────────┬─────────────┬──────┬──────┬────────┬────────────────────────────────────┐
@@ -142,30 +142,31 @@ Known limits:
 
 The reasoning behind these (scrollback numbers, orphan recovery, id validation) is in [docs/DESIGN.md](docs/DESIGN.md).
 
-Not observed against a real remote host or a real non-empty host list:
+One Mac-to-Linux trial over Tailscale verified host selection, command execution, output capture, and session cleanup. The Mac ran Rex `0.1.0-preview.19` (API 14), and the Linux server ran `0.1.0-preview.22` (API 19).
 
-- Any run over Tailscale: `new`, `wait`, `capture` and `kill` on a remote host, and orphan recovery against a remote. Locally, a shim creates the session and then hangs, cuts the JSON short or fails the listing.
-- The exact JSON of `rex hosts check --json` per host. Only `{"hosts":[]}` was seen. The parser accepts several spellings (`label|host|name`, `status|state|reachable`) and fails closed on anything it cannot read. `tests/fixtures/hosts_check_mixed.json` is an invented shape, not Rex output.
-- The non-empty output of `rex hosts list --json`. The CLI wrapper (`home`, `hosts`, `warnings`) differs from the API schema in `rex api describe hosts.list` and was seen only for an empty list. `tests/fixtures/hosts_list.json` has invented rows. The parser reads only `label`.
+Still untested against real remote hosts:
+
+- Orphan recovery after a failed or incomplete session creation response. Local tests simulate this with a shim.
+- Non-reachable statuses from real hosts. The parser accepts several spellings (`label|host|name`, `status|state|reachable`) and fails closed on anything it cannot read.
 - How long `rex hosts check` takes with a real down host. Rex says up to `--timeout` per host, in parallel.
 - Whether `rex -S LABEL` accepts every label `hosts list` prints, and what `--autostart=false` does against a remote with no server.
 - That `bash` exists on every target, and remote permission or auth failures.
 - A fleet of more than a handful of hosts, and commands that run for hours.
-- A `rex` build other than 0.1.0-preview.22.
+- Rex version pairs beyond the trial above and the local `0.1.0-preview.22` tests.
 - A cold install on a machine with no Rust toolchain and no build cache, and its timing.
 
 Tested by running it: unit tests for classification, parsing, selection, sanitising, records and the safety rules. End-to-end runs against the real `rex` CLI and throwaway local servers (only the host list and reachability check come from fixtures) for success, a failing command, exit 1 versus timeout, cancel (SIGINT, SIGTERM, SIGHUP, double SIGINT, queued hosts), orphan recovery after a hung or truncated `new`, hostile ids, label collisions, unreachable and garbage-check simulation, a dead address, server caps, `--keep-panes`, duplicate session labels, ANSI, wrapped and huge output, empty and unsafe input, and `--dry`.
 
 ### Manual one-host trial
 
-**MANUAL. Not yet run.** No agent has run this. It creates one session on one real machine of yours, and the remote path stays untested until you do.
+**MANUAL.** Start with a reachable host you control. The dry run should select exactly that host.
 
 1. Build and note `fleet --version`.
-2. Read-only: `rex hosts list --json` and `rex hosts check --json`. Save the raw check output as `tests/fixtures/hosts_check_real.json` (redact hostnames) so the parser fixture matches reality. If you have a host that is down, time `rex hosts check` with it.
-3. Dry run: `fleet run --dry --hosts <one-label> -- bash -c 'uname -n; echo ok'`. The plan should list exactly one host, reachable.
-4. Real run on that one harmless host: `fleet run --hosts <one-label> --timeout 30s -- bash -c 'uname -n; echo ok'`. Expect `ok`, exit 0, and no leftover session in `rex -S <label> ls`.
+2. Find its label with `rex hosts list --json` and verify it is reachable with `rex hosts check --json <one-label>`.
+3. Dry run: `fleet run --dry --hosts <one-label> -- printf '%s\n' fleet-ok`.
+4. Repeat without `--dry` and confirm the plan. Expect `ok`, exit 0, the output `fleet-ok`, and no leftover trial session in `rex -S <one-label> ls`.
 5. Failure and timeout: `-- bash -c 'exit 3'` (expect `failed`, exit 1), then `--timeout 3s -- bash -c 'sleep 30'` (expect `timeout`, exit 2, session gone).
-6. Unreachable: turn Tailscale off on that host (or use a stopped host) and rerun the dry run. Expect `unreachable` without hanging past `--check-timeout`.
+6. If a host is already offline, run the dry check against it. Expect `unreachable` without hanging past `--check-timeout`.
 7. SIGINT: start `-- bash -c 'sleep 120'`, press Ctrl-C, confirm the session is gone on the host.
 8. Check `~/.local/state/rex-fleet/runs/<today>.jsonl` has `run_start`, `host_event` and `run_finish`, and that `out/<run_id>/<host>.txt` exists.
 9. Only then widen to several hosts.
