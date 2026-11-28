@@ -22,7 +22,7 @@ mise run install          # builds, then copies fleet to ~/.local/bin
 fleet --version
 ```
 
-`mise run install` writes only `~/.local/bin/fleet`. Use `PREFIX=/some/dir mise run install` for `/some/dir/bin`. The default uses the same code path (`PREFIX` defaults to `~/.local`). Build output goes to `~/.cache/rex-fleet/`, not the repo. The first build downloads the Rust toolchain and compiles the dependencies, so it is slower than later ones. Make sure `~/.local/bin` is on your `PATH`.
+`mise run install` builds into `~/.cache/rex-fleet/` and installs `fleet` in `~/.local/bin`. Add that directory to your `PATH`. To install somewhere else, run `PREFIX=/some/dir mise run install`. That installs `/some/dir/bin/fleet`.
 
 ## Quick start
 
