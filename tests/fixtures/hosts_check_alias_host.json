@@ -1,0 +1,27 @@
+{
+  "_note": "INVENTED shape (alias variant of hosts_check_mixed.json): the same rows with every identity carried under `host`, the reachable row included, and the offline row spelled `Charlie` to pin case-insensitive attribution. Replace with real output after the manual trial.",
+  "hosts": [
+    {
+      "host": "alpha",
+      "status": "reachable",
+      "endpoint": "alpha.example.ts.net"
+    },
+    {
+      "host": "bravo",
+      "status": "not reachable from here",
+      "detail": "no route to host"
+    },
+    {
+      "host": "Charlie",
+      "status": "down",
+      "detail": "connection answered, not a Rex server"
+    },
+    {
+      "host": "delta",
+      "status": "sleeping"
+    },
+    {
+      "host": "echo"
+    }
+  ]
+}
