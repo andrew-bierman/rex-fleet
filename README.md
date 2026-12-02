@@ -138,6 +138,7 @@ Known limits:
 - The command's arguments are visible in `ps` on the host and are saved in the run records (cut to 2000 bytes).
 - Concurrency is per `fleet` run. Two runs can hit the same host. Server session and block caps are reported as `error_kind: cap` and not retried.
 - The host list is whatever the local Rex lists.
+- A check row is attributed only when its identity (`label`, `host` or `name`, first one present) equals the configured label ignoring case. An alias value that differs from every listed label attributes nothing and that host reports `rex hosts check did not report this host`; there is no fuzzy alias matching.
 - `rex` is preview software. `src/rex.rs` is the only place that builds its flags. An API revision other than 19 prints a warning.
 
 The reasoning behind these (scrollback numbers, orphan recovery, id validation) is in [docs/DESIGN.md](docs/DESIGN.md).

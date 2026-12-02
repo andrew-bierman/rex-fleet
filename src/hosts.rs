@@ -264,4 +264,114 @@ mod tests {
             assert!(parse_hosts_check(bad).is_err(), "{bad:?}");
         }
     }
+
+    fn pairs(json: &str) -> Vec<(String, Reach)> {
+        parse_hosts_check(json).unwrap()
+    }
+
+    fn expected_mixed_rows() -> Vec<(String, Reach)> {
+        vec![
+            ("alpha".into(), Reach::Reachable),
+            (
+                "bravo".into(),
+                Reach::Unreachable("not reachable from here: no route to host".into()),
+            ),
+            (
+                "Charlie".into(),
+                Reach::Unreachable("down: connection answered, not a Rex server".into()),
+            ),
+            ("delta".into(), Reach::Unreachable("sleeping".into())),
+            ("echo".into(), Reach::Unreachable("unknown status".into())),
+        ]
+    }
+
+    #[test]
+    fn alias_host_variant_pins_identity_under_host() {
+        let json = include_str!("../tests/fixtures/hosts_check_alias_host.json");
+        assert_eq!(pairs(json), expected_mixed_rows());
+    }
+
+    #[test]
+    fn alias_name_variant_pins_identity_under_name() {
+        let json = include_str!("../tests/fixtures/hosts_check_alias_name.json");
+        assert_eq!(pairs(json), expected_mixed_rows());
+    }
+
+    #[test]
+    fn alias_mixed_variant_pins_per_row_keys_and_never_cross_attributes() {
+        let json = include_str!("../tests/fixtures/hosts_check_alias_mixed.json");
+        let mut expected = expected_mixed_rows();
+        // The alias-shaped value row parses with its own identity and reach.
+        expected.push(("charlie.example.ts.net".into(), Reach::Reachable));
+        assert_eq!(pairs(json), expected);
+        // The run path attributes a row only when its identity case-insensitively
+        // equals a configured label. The alias value differs from every configured
+        // label even ignoring case, so it can never be attributed to one: the
+        // only "charlie" (any case) in the output is the configured `Charlie` row.
+        let identities: Vec<_> = pairs(json).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            identities
+                .iter()
+                .filter(|id| id.eq_ignore_ascii_case("charlie"))
+                .count(),
+            1,
+            "exactly the configured Charlie row"
+        );
+    }
+
+    #[test]
+    fn missing_host_variant_omits_delta_so_the_run_path_reports_it_not_checked() {
+        let json = include_str!("../tests/fixtures/hosts_check_missing_host.json");
+        // This variant omits `delta` entirely and spells the identity `charlie`
+        // (lowercase, unlike the alias variants' `Charlie`); the parser keeps
+        // the fixture's spelling verbatim either way.
+        let mut expected = expected_mixed_rows();
+        expected.retain(|(id, _)| id != "delta");
+        let expected: Vec<(String, Reach)> = expected
+            .into_iter()
+            .map(|(id, reach)| {
+                if id == "Charlie" {
+                    ("charlie".into(), reach)
+                } else {
+                    (id, reach)
+                }
+            })
+            .collect();
+        assert_eq!(pairs(json), expected);
+    }
+
+    #[test]
+    fn a_row_with_both_label_and_host_uses_label() {
+        let rows = pairs(
+            r#"[
+                {"label":"L","host":"H","name":"N","status":"reachable"},
+                {"host":"H","name":"N","status":"reachable"},
+                {"name":"N","status":"reachable"}
+            ]"#,
+        );
+        assert_eq!(
+            rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            ["L", "H", "N"]
+        );
+    }
+
+    #[test]
+    fn reachable_matches_case_insensitively_and_only_reachable() {
+        let rows = pairs(
+            r#"[
+                {"label":"a","status":"REACHABLE"},
+                {"label":"b","status":"Reachable"},
+                {"label":"c","status":"  reachable  "},
+                {"label":"d","status":"REACHABLE,"}
+            ]"#,
+        );
+        assert_eq!(rows[0].1, Reach::Reachable);
+        assert_eq!(rows[1].1, Reach::Reachable);
+        assert_eq!(rows[2].1, Reach::Reachable);
+        assert_eq!(
+            rows[3].1,
+            Reach::Unreachable("REACHABLE,".into()),
+            "a different word is kept verbatim as unreachable"
+        );
+    }
 }

@@ -151,6 +151,7 @@ pub struct Out {
     pub elapsed: Duration,
 }
 
+#[derive(Debug)]
 pub struct Call {
     pub host: String,
     pub sub: String,
