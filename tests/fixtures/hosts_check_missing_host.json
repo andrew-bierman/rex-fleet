@@ -1,0 +1,23 @@
+{
+  "_note": "INVENTED shape (variant of hosts_check_mixed.json): the same rows with `delta` omitted entirely, so one selected host is absent from check output and must report not checked with the run exiting 2. Replace with real output after the manual trial.",
+  "hosts": [
+    {
+      "label": "alpha",
+      "status": "reachable",
+      "endpoint": "alpha.example.ts.net"
+    },
+    {
+      "label": "bravo",
+      "status": "not reachable from here",
+      "detail": "no route to host"
+    },
+    {
+      "label": "charlie",
+      "status": "down",
+      "detail": "connection answered, not a Rex server"
+    },
+    {
+      "label": "echo"
+    }
+  ]
+}

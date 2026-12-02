@@ -214,6 +214,322 @@ fn unreachable_hosts_are_recorded_without_any_call_and_the_rest_run() {
     assert!(out.stdout.contains("unreachable"));
 }
 
+/// The configured labels the alias variants are written against: the third one is
+/// mixed case on purpose, so a relabeled or lowercased row cannot pass.
+const VARIANT_HOSTS: [&str; 5] = ["alpha", "bravo", "Charlie", "delta", "echo"];
+
+fn fixture_path(file: &str) -> String {
+    format!(
+        "{}{file}",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/")
+    )
+}
+
+/// Serve a committed `tests/fixtures/` check fixture through the shim, byte-for-byte.
+fn check_fixture(lab: &Lab, file: &str) {
+    let raw = std::fs::read_to_string(fixture_path(file)).unwrap();
+    lab.write_check(&raw);
+}
+
+fn lab_with_check(labels: &[&str], file: &str) -> Lab {
+    let lab = lab_with_hosts(labels);
+    check_fixture(&lab, file);
+    lab
+}
+
+/// The committed fixture minus every line carrying `label`'s identity value, so a
+/// test can drop one host's check row without editing the committed bytes.
+fn fixture_without_host(file: &str, label: &str) -> String {
+    let needle = format!("\"{label}\"");
+    std::fs::read_to_string(fixture_path(file))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.contains(&needle))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The rendered summary table's data rows as (HOST, STATE, NOTE) triples, in order.
+///
+/// The table's outer borders are `│` but its internal column separators render as
+/// `┆` (comfy-table's UTF8_FULL_CONDENSED preset), so both must be treated as
+/// cell delimiters: `│ alpha ┆ ok ┆ … │` splits into 8 cells, HOST at [1],
+/// STATE at [2], NOTE at [6].
+fn summary_rows(stdout: &str) -> Vec<(String, String, String)> {
+    stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with('│'))
+        .skip(1) // the header row
+        .map(|l| {
+            let cells: Vec<&str> = l.split(['│', '┆']).collect();
+            assert_eq!(cells.len(), 8, "summary row does not have six columns: {l}");
+            (
+                cells[1].trim().to_string(),
+                cells[2].trim().to_string(),
+                cells[6].trim().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// REQ-002, REQ-003: for every alias spelling, every selected host appears exactly
+/// once, in listed order, under its configured label byte-for-byte including case;
+/// `unreachable` lands only on the offline configured hosts, with Rex's reason in
+/// NOTE; and a reachable host is never marked unreachable or not-checked because its
+/// row spells identity with `host` or `name`.
+#[test]
+fn alias_spelled_check_rows_keep_every_configured_label_and_its_state() {
+    need_rex!();
+    for file in ["hosts_check_alias_host.json", "hosts_check_alias_name.json"] {
+        let lab = lab_with_check(&VARIANT_HOSTS, file);
+        let out = lab.run(&["--yes", "--", "echo", "hi"]);
+        assert_eq!(out.code, 2, "{file}: {}\n{}", out.stdout, out.stderr);
+
+        let want: [(&str, &str, &str); 5] = [
+            ("alpha", "ok", ""),
+            (
+                "bravo",
+                "unreachable",
+                "not reachable from here: no route to host",
+            ),
+            (
+                "Charlie",
+                "unreachable",
+                "down: connection answered, not a Rex server",
+            ),
+            ("delta", "unreachable", "sleeping"),
+            ("echo", "unreachable", "unknown status"),
+        ];
+        let rows = summary_rows(&out.stdout);
+        assert_eq!(
+            rows.len(),
+            want.len(),
+            "{file}: every selected host exactly once: {}",
+            out.stdout
+        );
+        for ((host, state, note), (want_host, want_state, want_note)) in
+            rows.iter().zip(want.iter())
+        {
+            assert_eq!(host, want_host, "{file}: label/order: {}", out.stdout);
+            assert_eq!(state, want_state, "{file}: {host}");
+            assert_eq!(note, want_note, "{file}: {host}: Rex's reason in NOTE");
+        }
+        assert!(
+            !rows.iter().any(|(h, _, _)| h == "charlie"),
+            "{file}: no row is lowercased: {}",
+            out.stdout
+        );
+
+        // Records agree with the table, one event per configured label.
+        let events = lab.events();
+        assert_eq!(events.len(), 5, "{file}");
+        for (want_host, want_state, _) in want.iter() {
+            let e = lab.event(want_host);
+            assert_eq!(e["host"], *want_host, "{file}: configured label in records");
+            assert_eq!(e["state"], *want_state, "{file}: {want_host}");
+        }
+        let a = lab.event("alpha");
+        assert!(
+            a["error_kind"].is_null() && a["session"].as_str().unwrap().starts_with("session:"),
+            "{file}: the reachable host ran, spelled {file} or not: {a}"
+        );
+        assert!(lab.output_of(&a).contains("hi"));
+        for h in ["bravo", "Charlie", "delta", "echo"] {
+            let e = lab.event(h);
+            assert_eq!(e["error_kind"], "unreachable", "{file}: {h}");
+            assert!(
+                e["session"].is_null() && e["output_ref"].is_null(),
+                "{file}: {h}"
+            );
+            assert!(
+                lab.calls_to(h).is_empty(),
+                "{file}: {h} must get no rex call at all: {:?}",
+                lab.calls_to(h)
+            );
+        }
+        assert!(
+            lab.calls()
+                .iter()
+                .all(|c| c.host.is_empty() || c.host == "alpha"),
+            "{file}: only the reachable host is called: {:?}",
+            lab.calls()
+                .iter()
+                .map(|c| (c.host.as_str(), c.sub.as_str()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(lab.finish()["counts"]["unreachable"], 4, "{file}");
+        assert!(lab.servers[0].sessions().is_empty(), "{file}");
+    }
+}
+
+/// REQ-002: removing an offline host from the listing and the check leaves every
+/// other row's label, order, state, and note unchanged; adding it back is the same run.
+#[test]
+fn removing_an_offline_host_leaves_every_other_row_unchanged() {
+    need_rex!();
+    let file = "hosts_check_alias_host.json";
+    let full = lab_with_check(&VARIANT_HOSTS, file);
+    let out_full = full.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(out_full.code, 2, "{}\n{}", out_full.stdout, out_full.stderr);
+    let rows_full = summary_rows(&out_full.stdout);
+    assert_eq!(rows_full.len(), 5, "{}", out_full.stdout);
+
+    let without = lab_with_check(&["alpha", "bravo", "Charlie", "echo"], file);
+    without.write_check(&fixture_without_host(file, "delta"));
+    let out_without = without.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(
+        out_without.code, 2,
+        "{}\n{}",
+        out_without.stdout, out_without.stderr
+    );
+    let rows_without = summary_rows(&out_without.stdout);
+    assert_eq!(
+        rows_without.len(),
+        4,
+        "delta is gone: {}",
+        out_without.stdout
+    );
+    assert!(
+        !rows_without.iter().any(|(h, _, _)| h.contains("delta")),
+        "{}",
+        out_without.stdout
+    );
+    // delta's absence must not disturb any other row: rows_full minus delta's own
+    // row equals rows_without exactly — same labels, same order, same states/notes.
+    let without_delta: Vec<(String, String, String)> = rows_full
+        .iter()
+        .filter(|(h, _, _)| h != "delta")
+        .cloned()
+        .collect();
+    assert_eq!(
+        rows_without, without_delta,
+        "removing delta changed some other row's label, order, state, or note: {}\n---\n{}",
+        out_full.stdout, out_without.stdout
+    );
+    assert_eq!(
+        without.finish()["counts"],
+        serde_json::json!({"ok": 1, "failed": 0, "unreachable": 3, "timeout": 0, "skipped": 0})
+    );
+}
+
+/// REQ-003: a selected host that the check output omits entirely keeps the existing
+/// not-checked wording, and the run still exits 2 because a selected host did not run.
+#[test]
+fn a_host_missing_from_check_output_stays_not_checked_and_exits_2() {
+    need_rex!();
+    let lab = lab_with_check(&VARIANT_HOSTS, "hosts_check_missing_host.json");
+    let out = lab.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let d = lab.event("delta");
+    assert_eq!(d["state"], "unreachable");
+    assert_eq!(d["error_kind"], "not_checked");
+    assert_eq!(d["error"], "rex hosts check did not report this host");
+    // The other rows keep the mixed fixture's attribution.
+    assert_eq!(lab.event("alpha")["state"], "ok");
+    for h in ["bravo", "Charlie", "echo"] {
+        assert_eq!(lab.event(h)["state"], "unreachable", "{h}");
+    }
+    let rows = summary_rows(&out.stdout);
+    assert_eq!(rows.len(), 5, "{}", out.stdout);
+    assert!(
+        rows.iter()
+            .any(|(h, _, n)| h == "delta" && n == "rex hosts check did not report this host"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(lab.finish()["counts"]["unreachable"], 4);
+    assert_eq!(lab.finish()["exit"], 2);
+}
+
+/// REQ-003: a check row whose identity value matches no configured label attributes
+/// nothing: the alias-shaped reachable row (`charlie.example.ts.net`) grants no
+/// session and changes no host's state (Charlie stays down, alpha stays ok), while
+/// the offline host beside it still reports Rex's own reason in NOTE.
+#[test]
+fn an_alias_valued_check_row_attributes_nothing_to_any_host() {
+    need_rex!();
+    let lab = lab_with_check(&VARIANT_HOSTS, "hosts_check_alias_mixed.json");
+    let out = lab.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+
+    // The summary lists exactly the five configured hosts, in order; the extra
+    // alias row contributes no row of its own.
+    let rows = summary_rows(&out.stdout);
+    let want: [(&str, &str, &str); 5] = [
+        ("alpha", "ok", ""),
+        (
+            "bravo",
+            "unreachable",
+            "not reachable from here: no route to host",
+        ),
+        (
+            "Charlie",
+            "unreachable",
+            "down: connection answered, not a Rex server",
+        ),
+        ("delta", "unreachable", "sleeping"),
+        ("echo", "unreachable", "unknown status"),
+    ];
+    assert_eq!(rows.len(), want.len(), "{}", out.stdout);
+    for ((host, state, note), (want_host, want_state, want_note)) in rows.iter().zip(want.iter()) {
+        assert_eq!(host, want_host, "{want_host}: label/order: {}", out.stdout);
+        assert_eq!(state, want_state, "{want_host}");
+        assert_eq!(note, want_note, "{want_host}: {}", out.stdout);
+    }
+    assert!(
+        !rows.iter().any(|(h, _, _)| h.contains("charlie")),
+        "the alias-valued row must not become a row of its own: {}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("charlie.example.ts.net"),
+        "the alias row's identity surfaces nowhere: {}",
+        out.stdout
+    );
+
+    // Records agree with the table: the alias row attributed nothing — no host
+    // gained or changed state (the `reachable` alias row did not flip Charlie to
+    // ok, and alpha is still ok) — and bravo reports Rex's own reason.
+    let events = lab.events();
+    assert_eq!(events.len(), 5, "{}", out.stdout);
+    let a = lab.event("alpha");
+    assert_eq!(a["state"], "ok", "{a}");
+    let c = lab.event("Charlie");
+    assert_eq!(
+        (c["state"].as_str(), c["error_kind"].as_str()),
+        (Some("unreachable"), Some("unreachable")),
+        "{c}"
+    );
+    assert_eq!(
+        c["error"], "down: connection answered, not a Rex server",
+        "{c}"
+    );
+    let b = lab.event("bravo");
+    assert_eq!(b["state"], "unreachable", "{b}");
+    assert_eq!(b["error_kind"], "unreachable", "{b}");
+    assert_eq!(
+        b["error"], "not reachable from here: no route to host",
+        "{b}"
+    );
+    assert!(
+        lab.calls_to("bravo").is_empty(),
+        "{:?}",
+        lab.calls_to("bravo")
+    );
+    assert!(
+        lab.calls()
+            .iter()
+            .all(|c| c.host.is_empty() || c.host == "alpha"),
+        "only the reachable configured host is called: {:?}",
+        lab.calls()
+            .iter()
+            .map(|c| (c.host.as_str(), c.sub.as_str()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(lab.finish()["counts"]["unreachable"], 4);
+    assert_eq!(lab.finish()["exit"], 2);
+}
+
 #[test]
 fn a_slow_hosts_check_is_not_waited_on_per_host_and_garbage_fails_closed() {
     need_rex!();
@@ -605,6 +921,136 @@ fn hosts_whose_labels_differ_only_by_case_are_not_merged() {
     );
     assert_eq!(lab.event("alpha")["state"], "ok");
     assert_eq!(lab.events().len(), 2);
+}
+
+/// REQ-004: a case-insensitive glob keeps the configured labels everywhere — the run
+/// record, the ledger rows, the captured output files, and the per-host session calls.
+#[test]
+fn a_case_insensitive_glob_records_the_configured_labels_end_to_end() {
+    need_rex!();
+    let lab = lab_with_hosts(&["web-1", "WEB-2"]);
+    let out = lab.run(&["--yes", "--hosts", "web-*", "--", "echo", "hello-fleet"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+
+    // The run record keeps the configured labels, in the order the listing had them:
+    // never the glob, never a lowercased form.
+    let records = lab.records();
+    assert_eq!(records[0]["kind"], "run_start");
+    assert_eq!(
+        records[0]["hosts_selected"],
+        serde_json::json!(["web-1", "WEB-2"])
+    );
+
+    // Ledger rows attribute the states to the right configured labels, byte for byte,
+    // and each captured output file is named after its own host.
+    assert_eq!(lab.events().len(), 2);
+    let run_id = records[0]["run_id"].as_str().unwrap();
+    for h in ["web-1", "WEB-2"] {
+        let e = lab.event(h);
+        assert_eq!(e["state"], "ok", "{e}");
+        assert_eq!(e["output_ref"], format!("out/{run_id}/{h}.txt"), "{e}");
+        assert!(
+            lab.output_of(&e).contains("hello-fleet"),
+            "{}",
+            lab.output_of(&e)
+        );
+    }
+
+    // Each host's session was created under its exact configured spelling with the run's
+    // session label; no lowercased host was ever addressed.
+    let calls = lab.calls();
+    let news: Vec<_> = calls.iter().filter(|c| c.sub == "new").collect();
+    assert_eq!(news.len(), 2, "{calls:?}");
+    for c in &news {
+        assert!(c.host == "web-1" || c.host == "WEB-2", "{calls:?}");
+        assert!(c.args.contains("fleet-test"), "{calls:?}");
+    }
+    assert!(
+        calls.iter().all(|c| c.host != "web-2"),
+        "a lowercased host spelling was addressed: {calls:?}"
+    );
+
+    let finish = lab.finish();
+    assert_eq!(finish["counts"]["ok"], 2);
+    assert_eq!(finish["exit"], 0);
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
+}
+
+/// REQ-004: duplicate and invalid labels keep their `duplicate #N` / `invalid label #N`
+/// stand-ins in the record — position and all — without altering the real hosts' rows,
+/// files, or rex calls.
+#[test]
+fn stand_ins_carry_position_in_records_without_touching_other_hosts() {
+    need_rex!();
+    let lab = lab_with_hosts(&["web-1", "web-2"]);
+    lab.write_hosts(&["web-1", "WEB-1", "bad label;rm", "web-2"]);
+    lab.write_check(
+        r#"{"hosts":[{"label":"web-1","status":"reachable"},{"label":"web-2","status":"reachable"}]}"#,
+    );
+    let out = lab.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(
+        out.code, 2,
+        "a skipped host is not success: {}\n{}",
+        out.stdout, out.stderr
+    );
+
+    // hosts_selected keeps the listed order; the stand-ins carry the position and the
+    // real labels are not rewritten.
+    let records = lab.records();
+    assert_eq!(records[0]["kind"], "run_start");
+    assert_eq!(
+        records[0]["hosts_selected"],
+        serde_json::json!([
+            "web-1",
+            "WEB-1 (duplicate #2)",
+            "bad_label_rm (invalid label #3)",
+            "web-2"
+        ])
+    );
+
+    // Ledger rows attribute the right states to the right rows.
+    assert_eq!(lab.events().len(), 4);
+    for h in ["web-1", "web-2"] {
+        let e = lab.event(h);
+        assert_eq!(e["state"], "ok", "{e}");
+    }
+    let dup = lab.event("WEB-1 (duplicate #2)");
+    assert_eq!(
+        (dup["state"].as_str(), dup["error_kind"].as_str()),
+        (Some("skipped"), Some("duplicate_label"))
+    );
+    let bad = lab.event("bad_label_rm (invalid label #3)");
+    assert_eq!(
+        (bad["state"].as_str(), bad["error_kind"].as_str()),
+        (Some("skipped"), Some("invalid_label"))
+    );
+    for skipped in [&dup, &bad] {
+        assert!(
+            skipped["session"].is_null() && skipped["output_ref"].is_null(),
+            "{skipped}"
+        );
+    }
+
+    // Only the hosts that ran have captured output files, named by their configured label.
+    let run_id = records[0]["run_id"].as_str().unwrap();
+    let mut files: Vec<String> = std::fs::read_dir(lab.state_dir().join("out").join(run_id))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["web-1.txt", "web-2.txt"]);
+
+    // A skipped label never reaches rex.
+    assert!(
+        lab.calls()
+            .iter()
+            .all(|c| c.host != "WEB-1" && c.host != "bad label;rm"),
+        "{:?}",
+        lab.calls()
+    );
+
+    assert_eq!(lab.finish()["counts"]["skipped"], 2);
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
 }
 
 fn event_sessions_on_server(lab: &Lab) -> Vec<String> {
