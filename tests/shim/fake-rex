@@ -4,14 +4,15 @@
 # - `rex hosts list|check` answer from fixture files, because the test setup has no hosts.
 # - `rex -S LABEL ...` rewrites LABEL to a local test server's address (FLEET_SHIM_MAP,
 #   lines of "label unix:///path") and runs the REAL rex against it.
-# - Everything else goes to the real rex untouched.
-# - Every call is logged to FLEET_SHIM_CALLS as: ns-timestamp, host, subcommand, args.
+# - Unscoped calls are refused. Version reports come from the active fixture.
+# - Every call is logged to FLEET_SHIM_CALLS as: host, subcommand, args.
 #
 # It never targets anything but the addresses in the map.
 real="${FLEET_SHIM_REAL_REX:-rex}"
+: "${FLEET_SHIM_ROOT:?private fixture root required}"
 
 log() {
-  [ -n "${FLEET_SHIM_CALLS:-}" ] && printf '%s\t%s\t%s\t%s\n' "$(date +%s%N)" "$1" "$2" "$3" >> "$FLEET_SHIM_CALLS"
+  [ -n "${FLEET_SHIM_CALLS:-}" ] && printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$FLEET_SHIM_CALLS"
   return 0
 }
 
@@ -21,7 +22,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -S) host="$2"; shift 2 ;;
     --timeout) pre+=("$1" "$2"); shift 2 ;;
-    --autostart=*) pre+=("$1"); shift ;;
+    --autostart=false) shift ;;
+    --autostart|--autostart=*) echo "shim: autostart is disabled" >&2; exit 2 ;;
     *) break ;;
   esac
 done
@@ -41,9 +43,19 @@ if [ "$sub" = hosts ]; then
   exit 0
 fi
 
+fixture_socket() {
+  case "$1" in
+    "unix://$FLEET_SHIM_ROOT/"*.sock) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *"/../"*|*"/./"*) return 1 ;;
+  esac
+}
+
 if [ -n "$host" ]; then
   sock=$(awk -v h="$host" '$1 == h { print $2 }' "$FLEET_SHIM_MAP")
-  if [ -z "$sock" ]; then
+  if ! fixture_socket "$sock"; then
     echo "shim: host $host is not in the map" >&2
     exit 2
   fi
@@ -51,18 +63,18 @@ if [ -n "$host" ]; then
   # Failure simulations for the cases a real remote would produce (FLEET_SHIM_* are passed on).
   if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_HANG:-}" ]; then
     # The server creates the session, then the call never returns.
-    "$real" -S "$sock" "${pre[@]}" "$@" >/dev/null
+    "$real" -S "$sock" --autostart=false "${pre[@]}" "$@" >/dev/null
     exec sleep 300
   fi
   if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_TRUNCATE:-}" ]; then
     # The server creates the session, but the JSON comes back cut off.
-    "$real" -S "$sock" "${pre[@]}" "$@" >/dev/null
+    "$real" -S "$sock" --autostart=false "${pre[@]}" "$@" >/dev/null
     printf '{"session_id":"sess'
     exit 0
   fi
   if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_HOSTILE_IDS:-}" ]; then
     # The server creates the session but reports ids that look like flags.
-    "$real" -S "$sock" "${pre[@]}" "$@" >/dev/null
+    "$real" -S "$sock" --autostart=false "${pre[@]}" "$@" >/dev/null
     printf '{"session_id":"--version","initial_windows":[{"block_ids":["--help"]}]}'
     exit 0
   fi
@@ -71,13 +83,20 @@ if [ -n "$host" ]; then
     exit 1
   fi
   if [ "$sub" = kill ]; then
-    "$real" -S "$sock" "${pre[@]}" "$@"
+    "$real" -S "$sock" --autostart=false "${pre[@]}" "$@"
     rc=$?
     log "$host" "kill-done" "$*"
     exit $rc
   fi
-  exec "$real" -S "$sock" "${pre[@]}" "$@"
+  exec "$real" -S "$sock" --autostart=false "${pre[@]}" "$@"
 fi
 
 log "" "$sub" "$*"
-exec "$real" "${pre[@]}" "$@"
+if [ "$sub" = whoami ]; then
+  sock=$(awk 'NR == 1 { print $2 }' "$FLEET_SHIM_MAP" 2>/dev/null)
+  if fixture_socket "$sock" && [ -S "${sock#unix://}" ]; then
+    exec "$real" -S "$sock" --autostart=false "${pre[@]}" "$@"
+  fi
+fi
+echo "shim: refusing unscoped Rex request" >&2
+exit 2
