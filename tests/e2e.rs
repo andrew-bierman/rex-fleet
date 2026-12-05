@@ -597,6 +597,8 @@ fn a_dead_host_does_not_stall_the_run() {
         (Some("failed"), Some("transport"))
     );
     assert!(g["session"].is_null());
+    assert_eq!(lab.events().len(), 2);
+    assert!(lab.servers[0].wait_sessions(0, Duration::from_secs(5)));
 }
 
 /// With one server permit both hosts race for it, so which one wins is not asserted:
