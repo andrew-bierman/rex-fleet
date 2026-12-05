@@ -5,9 +5,18 @@
 
 ## How the end-to-end tests stay safe
 
-- `tests/common/mod.rs` starts throwaway Rex servers under `~/.cache/rex-fleet/e2e/` (`rex server run --listen unix://... --restore=false`, optional `--max-sessions` and `--max-blocks`), and stops them and deletes the directory on drop. The live Rex server is never targeted, and no remote host is ever touched.
-- The test setup has no Rex hosts, so `tests/shim/fake-rex` (selected with `FLEET_REX_BIN`) answers `rex hosts list` and `rex hosts check` from fixture files and rewrites `-S LABEL` to a local test server's socket (`FLEET_SHIM_MAP`). Every other call goes to the real `rex`. It logs each call to `FLEET_SHIM_CALLS`, which is how tests assert what was and was not called (a dry run makes no `new`; an unreachable host gets no call).
-- Sessions created by the tests are labelled `fleet-test` and live only on those isolated servers.
+- Each test uses a private directory under `/tmp` and an explicit Unix socket
+  with a fresh home, empty Rex config, restore disabled and Tailscale off.
+  The harness verifies the server PID, socket and empty session list before use.
+- `tests/shim/fake-rex` answers host discovery and checks with local fixture
+  files. It forwards only mapped Unix socket paths within the private directory.
+  Its version probe uses that same fixture endpoint. Unscoped calls are refused.
+- The mixed-host cleanup test deliberately maps one reachable label to a missing
+  private socket. It checks that both hosts have one result, the live fixture
+  completes, the failed connection has no session, and the live server has no
+  remaining sessions.
+- The signal tests exercise cleanup of already-created fixture sessions.
+  Run with `cargo test --locked -j1 --test e2e -- --test-threads=1` and Rex on PATH.
 
 ## Fixtures
 

@@ -1,20 +1,18 @@
 //! Harness: throwaway local Rex servers plus the fake-rex shim.
 //!
 //! Nothing here touches the live Rex server or any remote host. Every session is
-//! created on an isolated server started under ~/.cache/rex-fleet/e2e and labelled
+//! created on an isolated server started under a private temporary root and labelled
 //! "fleet-test"; each server is stopped and its directory deleted on drop.
 #![allow(dead_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 pub const LABEL: &str = "fleet-test";
-static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 pub fn rex_available() -> bool {
     Command::new("rex")
@@ -36,16 +34,19 @@ macro_rules! need_rex {
     };
 }
 
-fn cache_root() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").expect("HOME")).join(".cache/rex-fleet/e2e")
-}
-
-fn rex_cmd() -> Command {
-    let mut c = Command::new("rex");
-    for k in ["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_SERVER"] {
-        c.env_remove(k);
-    }
-    c
+fn isolate(command: &mut Command, home: &Path) {
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("PATH"))
+        .env("HOME", home)
+        .env("SHELL", "/bin/sh")
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state-home"))
+        .env("XDG_RUNTIME_DIR", home)
+        .env("TMPDIR", home)
+        .current_dir(home);
 }
 
 pub struct Server {
@@ -61,12 +62,13 @@ impl Server {
         let sock = dir.join("s.sock");
         let url = format!("unix://{}", sock.display());
         let log = fs::File::create(dir.join("server.log")).unwrap();
-        let mut cmd = rex_cmd();
-        cmd.args(["server", "run", "--listen", &url, "--state-dir"])
+        let mut cmd = Command::new("rex");
+        isolate(&mut cmd, &dir);
+        cmd.args(["--autostart=false", "server", "run", "--listen", &url, "--state-dir"])
             .arg(dir.join("state"))
             .arg("--config")
             .arg(dir.join("empty.lua"))
-            .arg("--restore=false");
+            .args(["--restore=false", "--tailscale=false", "--no-fs"]);
         if let Some(n) = max_sessions {
             cmd.args(["--max-sessions", &n.to_string()]);
         }
@@ -82,8 +84,16 @@ impl Server {
         let server = Server { dir, url, child };
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if server.rex(&["whoami"]).status.success() {
-                return server;
+            if sock.exists() {
+                let out = server.rex(&["whoami", "--json"]);
+                if out.status.success() {
+                    let identity: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert_eq!(identity["endpoint"], server.url);
+                    assert_eq!(identity["pid"], server.child.id());
+                    assert_eq!(identity["session_count"], 0);
+                    assert_eq!(identity["tailscale"]["state"], "disabled");
+                    return server;
+                }
             }
             assert!(
                 Instant::now() < deadline,
@@ -95,8 +105,9 @@ impl Server {
     }
 
     pub fn rex(&self, args: &[&str]) -> std::process::Output {
-        rex_cmd()
-            .args(["-S", &self.url, "--autostart=false", "--timeout", "10s"])
+        let mut cmd = Command::new("rex");
+        isolate(&mut cmd, &self.dir);
+        cmd.args(["-S", &self.url, "--autostart=false", "--timeout", "10s"])
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -156,23 +167,26 @@ pub struct Call {
     pub host: String,
     pub sub: String,
     pub args: String,
-    pub ns: u128,
 }
 
 /// One test's world: a scratch dir, isolated servers, fixtures, and the shim wiring.
 pub struct Lab {
     pub root: PathBuf,
+    _scratch: tempfile::TempDir,
     pub servers: Vec<Server>,
     map: Vec<(String, usize)>,
 }
 
 impl Lab {
     pub fn new() -> Lab {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root = cache_root().join(format!("{}-{n}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        // Keep Unix socket paths within macOS and Linux length limits.
+        let scratch = tempfile::Builder::new()
+            .prefix("rex-fleet-")
+            .tempdir_in("/tmp")
+            .unwrap();
         let lab = Lab {
-            root,
+            root: scratch.path().to_path_buf(),
+            _scratch: scratch,
             servers: Vec::new(),
             map: Vec::new(),
         };
@@ -236,19 +250,15 @@ impl Lab {
 
     pub fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_fleet"));
+        isolate(&mut c, &self.root);
         c.arg("run")
             .args(args)
-            .env_clear()
-            .envs(
-                ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR"]
-                    .iter()
-                    .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v))),
-            )
             .env(
                 "FLEET_REX_BIN",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shim/fake-rex"),
             )
             .env("FLEET_SHIM_MAP", self.root.join("map"))
+            .env("FLEET_SHIM_ROOT", &self.root)
             .env("FLEET_SHIM_HOSTS_LIST", self.root.join("hosts_list.json"))
             .env("FLEET_SHIM_HOSTS_CHECK", self.root.join("hosts_check.json"))
             .env("FLEET_SHIM_CALLS", self.root.join("calls.tsv"))
@@ -275,9 +285,8 @@ impl Lab {
         };
         text.lines()
             .filter_map(|l| {
-                let mut p = l.splitn(4, '\t');
+                let mut p = l.splitn(3, '\t');
                 Some(Call {
-                    ns: p.next()?.parse().ok()?,
                     host: p.next()?.into(),
                     sub: p.next()?.into(),
                     args: p.next().unwrap_or_default().into(),
@@ -296,18 +305,13 @@ impl Lab {
 
     /// Most hosts between `new` and the end of `kill` at the same moment.
     pub fn max_in_flight(&self) -> usize {
-        let mut events: Vec<(u128, i32)> = Vec::new();
-        for c in self.calls() {
-            match c.sub.as_str() {
-                "new" => events.push((c.ns, 1)),
-                "kill-done" => events.push((c.ns, -1)),
-                _ => {}
+        let (mut cur, mut max) = (0_i32, 0_i32);
+        for call in self.calls() {
+            match call.sub.as_str() {
+                "new" => cur += 1,
+                "kill-done" => cur -= 1,
+                _ => continue,
             }
-        }
-        events.sort();
-        let (mut cur, mut max) = (0, 0);
-        for (_, d) in events {
-            cur += d;
             max = max.max(cur);
         }
         max as usize
@@ -363,6 +367,5 @@ impl Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         self.servers.clear();
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
