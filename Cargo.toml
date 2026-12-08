@@ -1,5 +1,5 @@
 [package]
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 name = "rex-fleet"
 version = "0.1.0"
 edition = "2024"
