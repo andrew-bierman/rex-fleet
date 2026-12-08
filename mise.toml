@@ -26,6 +26,10 @@ run = "mkdir -p \"$TMPDIR\" && cargo test --locked --lib --bins --test cli --tes
 description = "End-to-end tests against throwaway local Rex servers (needs rex on PATH)"
 run = "mkdir -p \"$TMPDIR\" && cargo test --locked --test e2e -- --test-threads=4"
 
+[tasks."test:install"]
+description = "Test install.sh against a throwaway repo (no build, no network)"
+run = "bash tests/install.sh"
+
 [tasks.fmt]
 description = "Check formatting"
 run = "cargo fmt --all -- --check"
