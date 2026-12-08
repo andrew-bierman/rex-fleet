@@ -14,6 +14,23 @@ You need:
 - At least one host in `rex hosts list`. With none, `fleet` has nothing to run on.
 - [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain (1.96.1).
 
+One command clones the source into `~/.local/share/rex-fleet-src`, checks out the latest release tag (or the default branch if there is none), then builds and installs `fleet` into `~/.local/bin` with mise:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-fleet/main/install.sh | bash
+fleet --version
+```
+
+The repository is private, so the `curl` one-liner has not been verified end to end; from a clone, run `bash install.sh`. Re-running it updates the checkout and rebuilds. Options, all environment variables:
+
+- `REF=v0.1.0 bash install.sh` pins a tag, branch or commit.
+- `PREFIX=/some/dir bash install.sh` installs `/some/dir/bin/fleet`.
+- `NO_BUILD=1 bash install.sh` only clones or updates, and prints the build commands. Without mise on `PATH` it does the same.
+- `SRC_DIR=...` and `REPO_URL=...` change where the source lives and where it comes from.
+
+<details>
+<summary>Manual install</summary>
+
 ```sh
 git clone https://github.com/andrew-bierman/rex-fleet
 cd rex-fleet
@@ -23,6 +40,8 @@ fleet --version
 ```
 
 `mise run install` builds into `~/.cache/rex-fleet/` and installs `fleet` in `~/.local/bin`. Add that directory to your `PATH`. To install somewhere else, run `PREFIX=/some/dir mise run install`. That installs `/some/dir/bin/fleet`.
+
+</details>
 
 ## Quick start
 
