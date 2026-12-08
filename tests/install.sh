@@ -49,4 +49,24 @@ git -C "$UP2" -c user.name=t -c user.email=t@example.com commit -q --allow-empty
 HOME="$W/home" SRC_DIR="$W/src2" PREFIX="$W/prefix" REPO_URL="$UP2" NO_BUILD=1 bash "$ROOT/install.sh" >/dev/null 2>&1
 [ "$(git -C "$W/src2" rev-parse HEAD)" = "$(git -C "$UP2" rev-parse main)" ] || fail "default-branch fallback"
 
+# Piped into bash (the curl | bash shape): runs fully, and --help works.
+rm -rf "$W/src3"
+out="$(HOME="$W/home" SRC_DIR="$W/src3" PREFIX="$W/prefix" REPO_URL="$UP" NO_BUILD=1 bash < "$ROOT/install.sh" 2>&1)"
+[ "$(git -C "$W/src3" describe --tags --exact-match HEAD)" = "v0.2.0" ] || fail "piped install did not finish"
+bash -s -- --help < "$ROOT/install.sh" | grep -q 'NO_BUILD' || fail "piped --help"
+
+# Dirty source checkout: fail clearly, keep the edit.
+git -C "$UP" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m four
+printf 'local edit\n' > "$W/src3/tracked.txt"
+git -C "$W/src3" -c user.name=t -c user.email=t@example.com add tracked.txt
+if out="$(HOME="$W/home" SRC_DIR="$W/src3" PREFIX="$W/prefix" REPO_URL="$UP" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)"; then fail "dirty checkout was not refused"; fi
+echo "$out" | grep -q "local changes" || fail "dirty checkout message"
+grep -q 'local edit' "$W/src3/tracked.txt" || fail "dirty edit was destroyed"
+
+# NO_BUILD with a pre-existing fleet binary must not print a smoke-check "ok".
+mkdir -p "$W/prefix/bin"
+printf '#!/bin/sh\nexit 0\n' > "$W/prefix/bin/fleet"; chmod +x "$W/prefix/bin/fleet"
+out="$(run)"
+echo "$out" | grep -q 'fleet --help ok' && fail "false ok after NO_BUILD"
+
 echo "INSTALL_SH_OK"
