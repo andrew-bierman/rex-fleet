@@ -64,11 +64,18 @@ impl Server {
         let log = fs::File::create(dir.join("server.log")).unwrap();
         let mut cmd = Command::new("rex");
         isolate(&mut cmd, &dir);
-        cmd.args(["--autostart=false", "server", "run", "--listen", &url, "--state-dir"])
-            .arg(dir.join("state"))
-            .arg("--config")
-            .arg(dir.join("empty.lua"))
-            .args(["--restore=false", "--tailscale=false", "--no-fs"]);
+        cmd.args([
+            "--autostart=false",
+            "server",
+            "run",
+            "--listen",
+            &url,
+            "--state-dir",
+        ])
+        .arg(dir.join("state"))
+        .arg("--config")
+        .arg(dir.join("empty.lua"))
+        .args(["--restore=false", "--tailscale=false", "--no-fs"]);
         if let Some(n) = max_sessions {
             cmd.args(["--max-sessions", &n.to_string()]);
         }
