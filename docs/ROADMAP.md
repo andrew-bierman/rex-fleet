@@ -37,10 +37,12 @@ no newer target or audience.
 
 Operators need to know exactly which binary they installed and which ref to
 pin for rollback. From a fresh authenticated clone on each pilot controller
-platform, record the installer-selected commit, the reported `fleet --version`,
-a real build in a disposable prefix, and a one-host smoke. The release tag,
-source commit and reported version must agree. Verify rollback by reinstalling
-a known-good ref in a disposable prefix.
+platform, build the candidate in a disposable `PREFIX`. Record the
+installer-selected commit, the output of `"$PREFIX/bin/fleet" --version`, and
+a one-host smoke using `"$PREFIX/bin/fleet" run`. The release tag, source commit
+and reported version must agree. Reinstall a known-good ref into the same
+disposable prefix for rollback, then repeat both the version check and the
+one-host smoke with `"$PREFIX/bin/fleet"`.
 
 ### RXF-PILOT-ENDPOINTS
 
