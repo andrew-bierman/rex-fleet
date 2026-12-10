@@ -23,7 +23,7 @@ fn top_level_help_and_version() {
     assert!(out.contains("run") && out.contains("Usage"));
     let (code, out, _) = fleet(&["--version"]);
     assert_eq!(code, 0);
-    assert!(out.starts_with("fleet 0.1.0"), "{out}");
+    assert!(out.starts_with("fleet 0.2.0"), "{out}");
 }
 
 #[test]
