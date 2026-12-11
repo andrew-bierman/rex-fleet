@@ -43,6 +43,45 @@ fleet --version
 
 </details>
 
+### Roll back to a known-good release
+
+From the authenticated launcher clone, set `PILOT_ROLLBACK_TAG` and
+`PILOT_ROLLBACK_COMMIT` to the approved tag and its full commit SHA. Reuse
+the same disposable source checkout (`PILOT_SRC`) and absolute install
+prefix (`PILOT_PREFIX`) from the candidate install. Review the approved
+revision's `mise.toml` and its build and scratch paths before reinstalling.
+
+```sh
+(
+  set -eu
+  command -v mise >/dev/null
+  tag_ref="refs/tags/$PILOT_ROLLBACK_TAG"
+  git -C "$PILOT_SRC" fetch --tags origin
+  commit="$(git -C "$PILOT_SRC" rev-parse "$tag_ref^{commit}")"
+  test "$commit" = "$PILOT_ROLLBACK_COMMIT"
+
+  env -u REPO_URL -u NO_BUILD REF="$tag_ref" SRC_DIR="$PILOT_SRC" PREFIX="$PILOT_PREFIX" \
+    MISE_JOBS=3 CARGO_BUILD_JOBS=3 nice -n 10 bash install.sh
+
+  test "$(git -C "$PILOT_SRC" rev-parse HEAD)" = "$commit"
+  version="${PILOT_ROLLBACK_TAG#v}"
+  manifest_version="$(git -C "$PILOT_SRC" show HEAD:Cargo.toml |
+    awk -F '"' '/^\[package\]$/ { package = 1; next }
+      /^\[/ { package = 0 }
+      package && /^version[[:space:]]*=/ { print $2; exit }')"
+  test "$manifest_version" = "$version"
+  binary_version="$("$PILOT_PREFIX/bin/fleet" --version)"
+  test "$binary_version" = "fleet $version"
+  printf 'Restored %s (%s), %s\n' "$PILOT_ROLLBACK_TAG" "$commit" "$binary_version"
+)
+```
+
+Require the installer's `fleet --help ok` line for that prefix and a passing
+identity check before running the rollback smoke. Repeat steps 2–4 with
+`"$PILOT_PREFIX/bin/fleet"`, the same authorized host, a fresh `REX_FLEET_DIR`
+and a unique `FLEET_SESSION_LABEL`. Capture `rex -S <one-label> ls` before
+and after the trial to verify cleanup. [Manual one-host trial](#manual-one-host-trial).
+
 ## Quick start
 
 ```sh
