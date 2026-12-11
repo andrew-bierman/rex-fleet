@@ -5,9 +5,13 @@
 
 ## How the end-to-end tests stay safe
 
-- Each test uses a private directory under `/tmp` and an explicit Unix socket
-  with a fresh home, empty Rex config, restore disabled and Tailscale off.
-  The harness verifies the server PID, socket and empty session list before use.
+- Each test creates a private directory under `/tmp` by default. Set
+  `REX_FLEET_TEST_TMPDIR` to an existing short SSD path such as `$HOME/.cache/rxf`.
+  Use an absolute UTF-8 path without whitespace. The harness checks the full
+  socket path against the platform limit.
+- Each server uses an explicit Unix socket, a fresh home, empty Rex config,
+  restore disabled and Tailscale off. The harness verifies the server PID,
+  socket and empty session list before use.
 - `tests/shim/fake-rex` answers host discovery and checks with local fixture
   files. It forwards only mapped Unix socket paths within the private directory.
   Its version probe uses that same fixture endpoint. Unscoped calls are refused.

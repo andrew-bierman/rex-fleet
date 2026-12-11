@@ -5,7 +5,9 @@
 //! "fleet-test"; each server is stopped and its directory deleted on drop.
 #![allow(dead_code)]
 
+use std::env;
 use std::fs;
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -57,9 +59,15 @@ pub struct Server {
 
 impl Server {
     pub fn start(dir: PathBuf, max_sessions: Option<u32>, max_blocks: Option<u32>) -> Server {
+        let sock = dir.join("s.sock");
+        SocketAddr::from_pathname(&sock).unwrap_or_else(|err| {
+            panic!(
+                "cannot use Rex test socket {}: {err}. Set REX_FLEET_TEST_TMPDIR to a shorter path",
+                sock.display()
+            )
+        });
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("empty.lua"), "").unwrap();
-        let sock = dir.join("s.sock");
         let url = format!("unix://{}", sock.display());
         let log = fs::File::create(dir.join("server.log")).unwrap();
         let mut cmd = Command::new("rex");
@@ -186,11 +194,25 @@ pub struct Lab {
 
 impl Lab {
     pub fn new() -> Lab {
-        // Keep Unix socket paths within macOS and Linux length limits.
+        let parent = env::var_os("REX_FLEET_TEST_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        assert!(
+            parent.is_absolute()
+                && parent
+                    .to_str()
+                    .is_some_and(|path| !path.bytes().any(|byte| byte.is_ascii_whitespace())),
+            "REX_FLEET_TEST_TMPDIR must be an absolute UTF-8 path without whitespace"
+        );
         let scratch = tempfile::Builder::new()
             .prefix("rex-fleet-")
-            .tempdir_in("/tmp")
-            .unwrap();
+            .tempdir_in(&parent)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "cannot create Rex test lab under {}: {err}",
+                    parent.display()
+                )
+            });
         let lab = Lab {
             root: scratch.path().to_path_buf(),
             _scratch: scratch,
