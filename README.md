@@ -54,22 +54,35 @@ revision's `mise.toml` and its build and scratch paths before reinstalling.
 ```sh
 (
   set -eu
+  case "${PILOT_SRC:-}" in
+    /*) ;;
+    *) printf '%s\n' 'PILOT_SRC must be an absolute source checkout path.' >&2; exit 1 ;;
+  esac
+  case "${PILOT_PREFIX:-}" in
+    /*) ;;
+    *) printf '%s\n' 'PILOT_PREFIX must be an absolute install prefix.' >&2; exit 1 ;;
+  esac
   command -v mise >/dev/null
   tag_ref="refs/tags/$PILOT_ROLLBACK_TAG"
   git -C "$PILOT_SRC" fetch --tags origin
   commit="$(git -C "$PILOT_SRC" rev-parse "$tag_ref^{commit}")"
   test "$commit" = "$PILOT_ROLLBACK_COMMIT"
 
+  version="${PILOT_ROLLBACK_TAG#v}"
+  manifest_version="$(git -C "$PILOT_SRC" show "$commit:Cargo.toml" |
+    awk -F '"' '/^\[package\]$/ { package = 1; next }
+      /^\[/ { package = 0 }
+      package && /^version[[:space:]]*=/ { print $2; exit }')"
+  if [ "$manifest_version" != "$version" ]; then
+    printf 'Rollback tag %s expects package version %s, found %s.\n' \
+      "$PILOT_ROLLBACK_TAG" "$version" "${manifest_version:-<missing>}" >&2
+    exit 1
+  fi
+
   env -u REPO_URL -u NO_BUILD REF="$tag_ref" SRC_DIR="$PILOT_SRC" PREFIX="$PILOT_PREFIX" \
     MISE_JOBS=3 CARGO_BUILD_JOBS=3 nice -n 10 bash install.sh
 
   test "$(git -C "$PILOT_SRC" rev-parse HEAD)" = "$commit"
-  version="${PILOT_ROLLBACK_TAG#v}"
-  manifest_version="$(git -C "$PILOT_SRC" show HEAD:Cargo.toml |
-    awk -F '"' '/^\[package\]$/ { package = 1; next }
-      /^\[/ { package = 0 }
-      package && /^version[[:space:]]*=/ { print $2; exit }')"
-  test "$manifest_version" = "$version"
   binary_version="$("$PILOT_PREFIX/bin/fleet" --version)"
   test "$binary_version" = "fleet $version"
   printf 'Restored %s (%s), %s\n' "$PILOT_ROLLBACK_TAG" "$commit" "$binary_version"
