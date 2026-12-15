@@ -72,11 +72,14 @@ elif "check" in args:
     response = dict(exists=True, diagnostics=["warning"] if os.getenv("GROK_FIXTURE_CHECK_WARNING") else [])
 elif "start" in args:
     assert "--tailscale=false" in args and args[args.index("--config") + 1] == str(config)
+    sock.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(sock))
     apply_config()
     response = dict(started=True)
 elif "status" in args:
+    if not active.exists():
+        sys.exit(1)
     listener = dict(endpoint=endpoint, transport="unix", primary=True, admission="peer_credentials")
     response = dict(endpoint=endpoint, rex_version="1.0.1", api_revision=31, you=dict(uid=os.getuid()),
                     tailscale=dict(state="disabled"), listeners=[listener])
@@ -191,6 +194,44 @@ old, new = (json.loads(Path(file).read_text())[0]["host"] for file in sys.argv[1
 assert old["id"] == new["id"] and old["endpoints"] != new["endpoints"]
 IDS
 
+cp "$prefix/run/active.json" "$scratch/expected-registry.json"
+rm "$prefix/run/active.json"
+python3 - "$root" "$prefix" "$next_fixture" "$new_endpoint" <<'SOCKETS'
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+root, prefix, binary, origin = sys.argv[1:]
+path = Path(prefix, "run", "server.sock")
+os.umask(0o077)
+for kind, error in (
+    (socket.SOCK_STREAM, "local Rex server status failed"),
+    (socket.SOCK_DGRAM, "private Rex socket state could not be determined"),
+):
+    path.unlink()
+    with socket.socket(socket.AF_UNIX, kind) as listener:
+        listener.bind(str(path))
+        if kind == socket.SOCK_STREAM:
+            listener.listen(1)
+        inode = path.stat().st_ino
+        result = subprocess.run(
+            ["bash", f"{root}/scripts/install-grok-rex.sh", "--version", "1.0.1",
+             "--prefix", prefix, "--binary", binary, "--host", "Pilot", origin],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 1 and error in result.stderr, result.stderr
+        assert path.stat().st_ino == inode, "setup replaced an unverified socket"
+
+path.unlink()
+with socket.socket(socket.AF_UNIX) as stale:
+    stale.bind(str(path))
+SOCKETS
+install --binary "$next_fixture" --host Pilot "$new_endpoint" >/dev/null
+cmp "$scratch/expected-registry.json" "$prefix/run/active.json"
+cmp "$scratch/backup.tar" "$prefix/previous.tar"
+
 if [[ -n "$real_rex" ]]; then
   export GROK_REX_REAL_BINARY="$real_rex" GROK_REX_REAL_REJECT_MARKER="$scratch/real-rejected"
   prefix="$real_prefix" install --binary "$real_rex" --host Pilot "$old_endpoint" >/dev/null
@@ -229,6 +270,29 @@ FAULT
   real hosts list --json | cmp "$scratch/real-before.json"
   prefix="$real_prefix" install --binary "$real_rex" --host Pilot "$new_endpoint" >/dev/null
   real hosts list --json | jq -e '.hosts[0].host.endpoints == ["https://replacement.invalid:443"]' >/dev/null
+  real hosts list --json | jq -S '.hosts' >"$scratch/real-registry.json"
+  cp "$real_prefix/previous.tar" "$scratch/real-backup.tar"
+  real server stop >/dev/null
+  python3 - "$real_prefix/run/server.sock" <<'STALE'
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+
+path = Path(sys.argv[1])
+for _ in range(50):
+    if not path.exists():
+        break
+    time.sleep(0.1)
+os.umask(0o077)
+with socket.socket(socket.AF_UNIX) as stale:
+    stale.bind(str(path))
+STALE
+  prefix="$real_prefix" install --binary "$real_rex" --host Pilot "$new_endpoint" >/dev/null
+  real server status --json | jq -e '.tailscale.state == "disabled" and all(.listeners[]; .transport == "unix")' >/dev/null
+  real hosts list --json | jq -S '.hosts' | cmp "$scratch/real-registry.json"
+  cmp "$scratch/real-backup.tar" "$real_prefix/previous.tar"
   echo "GROK_REX_REAL_OK"
 fi
 

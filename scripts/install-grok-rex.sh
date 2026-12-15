@@ -15,6 +15,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -164,8 +165,21 @@ def clean_diagnostics(report, step):
     require(report.get("diagnostics") == [], f"{step} reported diagnostics")
 
 
-def server_status(binary, endpoint):
-    info = cli(binary, "local Rex server status", "-S", endpoint, "server", "status", "--json")
+def server_status(binary, endpoint, *, recover_socket=None):
+    try:
+        info = cli(binary, "local Rex server status", "-S", endpoint, "server", "status", "--json")
+    except InstallError:
+        if recover_socket is None:
+            raise
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(str(recover_socket))
+            except ConnectionRefusedError:
+                return False
+            except OSError:
+                raise InstallError("private Rex socket state could not be determined") from None
+        raise
     listeners = info.get("listeners") or []
     require(info.get("endpoint") == endpoint and info.get("rex_version") == VERSION
             and info.get("api_revision") == API and info.get("tailscale", {}).get("state") == "disabled"
@@ -174,6 +188,7 @@ def server_status(binary, endpoint):
                     and row.get("admission") == "peer_credentials" for row in listeners)
             and all(row.get("transport") == "unix" for row in listeners),
             "expected the pinned Rex on the account's socket-only server")
+    return True
 
 
 def verify_registry(binary, endpoint, expected):
@@ -253,9 +268,8 @@ def install(args, prefix, rows, target_platform):
         clean_diagnostics(report, "staged Rex config check")
         require(report.get("exists") is True, "Rex did not load the staged config")
 
-        running = socket_present(sock)
+        running = socket_present(sock) and server_status(candidate, endpoint, recover_socket=sock)
         if running:
-            server_status(candidate, endpoint)
             verify_registry(candidate, endpoint, old["hosts"] if old else [])
         new = dict(version=args.version, binary_sha256=binary_hash,
                    config_sha256=digest(staged_config), hosts=rows)
@@ -283,7 +297,7 @@ def install(args, prefix, rows, target_platform):
             if not old or old["config_sha256"] != new["config_sha256"]:
                 publish(staged_config, config)
             if not running:
-                # This prefix owns the private socket. Existing sockets are never stopped.
+                # The pinned start command handles cleanup of any stale socket.
                 started = True
                 info = cli(binary, "socket-only Rex start", "-S", endpoint, "server", "start",
                            "--config", config, "--state-dir", state_dir, "--tailscale=false",
