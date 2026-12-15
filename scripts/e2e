@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export TMPDIR="${TMPDIR:-$HOME/.cache/rex-e2e}"
+mkdir -p "$TMPDIR"
+rex version
+export REX_FLEET_TEST_TMPDIR="$TMPDIR"
+rex --help >/dev/null
+cargo test --locked --test e2e -- --test-threads=1
