@@ -39,7 +39,15 @@ USAGE
     git clone -q "$REPO_URL" "$SRC_DIR"
   fi
 
-  local REF="${REF:-$(git -C "$SRC_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1)}"
+  if [ -z "${REF:-}" ]; then
+    REF="$(git -C "$SRC_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1)"
+    # The published v0.2.0 points to Cargo 0.1.0. Use the CI-verified
+    # replacement only for that exact tag, preserving explicit rollback.
+    if [ "$REF" = v0.2.0 ] &&
+       [ "$(git -C "$SRC_DIR" rev-parse 'refs/tags/v0.2.0^{commit}')" = 601de099e900436a91db9a06432322e11eb98980 ]; then
+      REF=1cb9f034ee204d499aae65b4e118511ced6c3065
+    fi
+  fi
   if [ -z "$REF" ]; then
     REF="$(git -C "$SRC_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##' || true)"
   fi
