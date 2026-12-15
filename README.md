@@ -2,6 +2,8 @@
 
 `fleet run -- COMMAND` runs one command on your Rex hosts at once and reports `ok`, `failed`, `unreachable`, `timeout` or `skipped` for each.
 
+The installer skips the misversioned v0.2.0 release (Cargo 0.1.0) by default. While that exact tag is newest, it selects [the verified build](https://github.com/andrew-bierman/rex-fleet/commit/1cb9f034ee204d499aae65b4e118511ced6c3065). Explicit `REF` pins still take precedence.
+
 ## Why
 
 You have several machines running Rex and no way to ask "run this on all of them and tell me what happened". Hosts sleep, drop off the tailnet or fail, so partial failure is normal. `fleet` treats it that way: a dead host never stalls the run, every host gets one result, and the Rex sessions it creates are killed afterwards.
