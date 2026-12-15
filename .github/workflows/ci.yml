@@ -17,6 +17,9 @@ env:
 
 jobs:
   check:
+    outputs:
+      unit: ${{ steps.unit.outcome }}
+      e2e: ${{ steps.e2e.outcome }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +32,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
+        id: unit
         run: cargo test --locked --lib --bins --test cli --test docs
       - name: Installer test
         run: bash tests/install.sh
@@ -41,5 +45,20 @@ jobs:
           tar -xzf rex.tar.gz -C rex-bin rex
           echo "$RUNNER_TEMP/rex-bin" >> "$GITHUB_PATH"
       - name: Exercise isolated Rex commands
+        id: e2e
         timeout-minutes: 8
         run: scripts/e2e
+
+  factory-proof:
+    if: always()
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require passing unit and E2E steps
+        env:
+          RESULT: ${{ needs.check.result }}
+          UNIT: ${{ needs.check.outputs.unit }}
+          E2E: ${{ needs.check.outputs.e2e }}
+        run: test "$RESULT/$UNIT/$E2E" = success/success/success
