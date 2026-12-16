@@ -6,4 +6,36 @@ mkdir -p "$TMPDIR"
 rex version
 export REX_FLEET_TEST_TMPDIR="$TMPDIR"
 rex --help >/dev/null
+
+# Amber compatibility check: local path load, setup(opts, ctx) idempotency, and action metadata
+amber_tmp="$(mktemp -d "$TMPDIR/amber-e2e.XXXXXX")"
+trap 'rm -rf "$amber_tmp"' EXIT
+repo_abs="$PWD"
+cat > "$amber_tmp/init.lua" <<EOF
+local plugin_path = "$repo_abs"
+package.path = plugin_path .. "/lua/?.lua;" .. plugin_path .. "/lua/?/init.lua;" .. package.path
+local mod = require("rex_fleet")
+assert(type(mod) == "table" and type(mod.setup) == "function", "module must return table with setup")
+mod.setup({}, { path = plugin_path, prefix = "$amber_tmp/prefix" })
+mod.setup({}, { path = plugin_path, prefix = "$amber_tmp/prefix" })
+assert(mod.bin() == "$amber_tmp/prefix/bin/fleet", "expected ctx.prefix bin resolution")
+EOF
+rex config check "$amber_tmp/init.lua" --json > "$amber_tmp/check.json"
+python3 - "$amber_tmp/check.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+diags = data.get("diagnostics") or []
+assert not diags, f"unexpected diagnostics: {diags}"
+actions = data.get("actions") or []
+for a in actions:
+    name = a.get("name")
+    assert isinstance(a.get("title"), str) and a["title"].strip(), f"{name} missing title"
+    assert isinstance(a.get("description"), str) and a["description"].strip(), f"{name} missing description"
+    args = a.get("args") or {}
+    assert args.get("type") == "object", f"{name} args not object: {args}"
+    for arg_name, schema in (args.get("properties") or {}).items():
+        assert schema.get("type") in {"string", "integer", "number", "boolean"}, f"{name}.{arg_name} untyped: {schema}"
+print(f"amber-compat ok: {len(actions)} actions verified")
+PY
+
 cargo test --locked --test e2e -- --test-threads=1
