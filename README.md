@@ -12,9 +12,40 @@ You have several machines running Rex and no way to ask "run this on all of them
 
 You need:
 
-- `rex` 0.1.0-preview.22 or newer (API revision 19) on `PATH`, and `bash` on every target host. `rex --version` does not exist; check with `rex whoami --json` (see `rex_version` and `api_revision`).
+- `rex` 0.1.0-preview.22 or newer (API revision >= 19; Amber's CLI requires Rex API revision >= 18) on `PATH`, and `bash` on every target host. `rex --version` does not exist; check with `rex whoami --json` (see `rex_version` and `api_revision`).
 - At least one host in `rex hosts list`. With none, `fleet` has nothing to run on.
 - [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain (1.96.1).
+
+### With Amber (recommended)
+
+Install with [Amber](https://github.com/andrew-bierman/amber):
+
+```sh
+amber install andrew-bierman/rex-fleet
+```
+
+Add `rex-fleet` to your `~/.config/rex/init.lua` (specify `main = "rex_fleet"` and the `build` command to install `fleet` into `$AMBER_PREFIX/bin`):
+
+```lua
+local amber = require("amber")
+amber.setup({
+  {
+    "andrew-bierman/rex-fleet",
+    main = "rex_fleet",
+    version = "^0.2.1",
+    build = 'cargo build --locked --release --bin fleet && mkdir -p "$AMBER_PREFIX/bin" && install -m 755 "${CARGO_TARGET_DIR:-target}/release/fleet" "$AMBER_PREFIX/bin/fleet"',
+  },
+})
+```
+
+Then verify:
+
+```sh
+rex config check && fleet --version
+```
+
+<details>
+<summary>Alternative: install.sh or manual install</summary>
 
 One command clones the source into `~/.local/share/rex-fleet-src`, checks out the latest release tag (or the default branch if there is none), then builds and installs `fleet` into `~/.local/bin` with mise:
 
@@ -23,15 +54,14 @@ curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-fleet/main/insta
 fleet --version
 ```
 
-The repository is private, so the `curl` one-liner has not been verified end to end; from a clone, run `bash install.sh`. Re-running it updates the checkout and rebuilds. Options, all environment variables:
+From a clone, run `bash install.sh`. Re-running it updates the checkout and rebuilds. Options, all environment variables:
 
 - `REF=v0.1.0 bash install.sh` pins a tag, branch or commit.
 - `PREFIX=/some/dir bash install.sh` installs `/some/dir/bin/fleet`.
 - `NO_BUILD=1 bash install.sh` only clones or updates, and prints the build commands. Without mise on `PATH` it does the same.
 - `SRC_DIR=...` and `REPO_URL=...` change where the source lives and where it comes from.
 
-<details>
-<summary>Manual install</summary>
+Manual install:
 
 ```sh
 git clone https://github.com/andrew-bierman/rex-fleet
