@@ -12,13 +12,13 @@ You have several machines running Rex and no way to ask "run this on all of them
 
 You need:
 
-- `rex` 0.1.0-preview.22 or newer (API revision >= 19; Amber's CLI requires Rex API revision >= 18) on `PATH`, and `bash` on every target host. `rex --version` does not exist; check with `rex whoami --json` (see `rex_version` and `api_revision`).
+- `Rex 1.0.1+` (API revision `>= 31`; Amber's CLI requires Rex API revision `>= 18`) on `PATH`, and `bash` on every target host. `rex --version` does not exist; check with `rex whoami --json` (see `rex_version` and `api_revision`).
 - At least one host in `rex hosts list`. With none, `fleet` has nothing to run on.
 - [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain (1.96.1).
 
 ### With Amber (recommended)
 
-Install with [Amber](https://github.com/andrew-bierman/amber):
+Install with [Amber](https://github.com/rawnly/amber):
 
 ```sh
 amber install andrew-bierman/rex-fleet
