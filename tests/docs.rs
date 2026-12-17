@@ -27,13 +27,13 @@ fn help_flags() -> Vec<String> {
 
 #[test]
 fn readme_documents_every_flag() {
-    let readme = read("README.md");
+    let reference = read("docs/REFERENCE.md");
     let flags = help_flags();
     assert!(flags.len() >= 10, "{flags:?}");
     for f in flags {
         assert!(
-            readme.contains(&format!("`{f}")),
-            "README does not document {f}"
+            reference.contains(&format!("`{f}")),
+            "docs/REFERENCE.md does not document {f}"
         );
     }
 }
@@ -42,25 +42,39 @@ fn readme_documents_every_flag() {
 fn readme_has_the_required_sections() {
     let readme = read("README.md");
     for needle in [
-        "## Why",
+        "# rex-fleet",
         "## Install",
-        "## Quick start",
-        "## Commands and flags",
-        "### Exit codes",
-        "## Configuration",
-        "## How it works",
-        "## Limitations and what is untested",
-        "### Manual one-host trial",
-        "## Related projects",
+        "## Try it",
+        "## Known limits",
         "## License",
     ] {
         assert!(readme.contains(needle), "README is missing {needle:?}");
     }
-    for code in ["| 0 |", "| 1 |", "| 2 |", "| 64 |", "| 70 |", "| 130 |"] {
-        assert!(readme.contains(code), "exit code row {code} missing");
-    }
     assert!(readme.contains("mise"), "install via mise");
-    assert!(readme.contains("MANUAL"), "the manual trial must be marked");
+
+    let reference = read("docs/REFERENCE.md");
+    for needle in ["## Commands and flags", "### Exit codes", "## Configuration"] {
+        assert!(
+            reference.contains(needle),
+            "docs/REFERENCE.md is missing {needle:?}"
+        );
+    }
+    for code in ["| 0 |", "| 1 |", "| 2 |", "| 64 |", "| 70 |", "| 130 |"] {
+        assert!(reference.contains(code), "exit code row {code} missing");
+    }
+
+    let limitations = read("docs/LIMITATIONS.md");
+    for needle in [
+        "## How it works",
+        "## Limitations and what is untested",
+        "### Manual one-host trial",
+    ] {
+        assert!(
+            limitations.contains(needle),
+            "docs/LIMITATIONS.md is missing {needle:?}"
+        );
+    }
+    assert!(limitations.contains("MANUAL"), "the manual trial must be marked");
 }
 
 #[test]
@@ -111,7 +125,12 @@ fn design_cites_point_at_real_lines_of_the_cached_rex_docs() {
     let lines: Vec<&str> = docs.lines().collect();
     let cite = regex::Regex::new(r"docs l\.(\d+)").unwrap();
     let mut seen = 0;
-    for file in ["README.md", "docs/DESIGN.md"] {
+    for file in [
+        "README.md",
+        "docs/REFERENCE.md",
+        "docs/LIMITATIONS.md",
+        "docs/DESIGN.md",
+    ] {
         for c in cite.captures_iter(&read(file)) {
             let n: usize = c[1].parse().unwrap();
             assert!(
@@ -152,7 +171,12 @@ fn cites_for_the_30_second_limit_land_on_text_that_says_so() {
     let lines: Vec<&str> = docs.lines().collect();
     let cite = regex::Regex::new(r"\bl\.(\d+)").unwrap();
     let mut checked = 0;
-    for file in ["README.md", "docs/DESIGN.md"] {
+    for file in [
+        "README.md",
+        "docs/REFERENCE.md",
+        "docs/LIMITATIONS.md",
+        "docs/DESIGN.md",
+    ] {
         for line in read(file).lines().filter(|l| l.contains("30 seconds")) {
             for c in cite.captures_iter(line) {
                 let n: usize = c[1].parse().unwrap();
@@ -187,7 +211,12 @@ fn a_cite_beside_a_single_rex_command_lands_on_that_command() {
     .unwrap();
     let cite = regex::Regex::new(r"docs l\.(\d+)").unwrap();
     let mut checked = 0;
-    for file in ["README.md", "docs/DESIGN.md"] {
+    for file in [
+        "README.md",
+        "docs/REFERENCE.md",
+        "docs/LIMITATIONS.md",
+        "docs/DESIGN.md",
+    ] {
         for line in read(file).lines() {
             let cmds: Vec<_> = cmd.captures_iter(line).collect();
             let cites: Vec<_> = cite.captures_iter(line).collect();
