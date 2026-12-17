@@ -39,3 +39,4 @@ print(f"amber-compat ok: {len(actions)} actions verified")
 PY
 
 cargo test --locked --test e2e -- --test-threads=1
+python3 -I tests/amber-readme-e2e.py
