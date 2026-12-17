@@ -27,16 +27,21 @@ amber install andrew-bierman/rex-fleet
 Add `rex-fleet` to your `~/.config/rex/init.lua` (specify `main = "rex_fleet"` and the `build` command to install `fleet` into `$AMBER_PREFIX/bin`):
 
 ```lua
-local amber = require("amber")
+local amber = dofile(os.getenv("HOME") .. "/.local/share/rex/amber/amber.lua")
+
 amber.setup({
-  {
-    "andrew-bierman/rex-fleet",
-    main = "rex_fleet",
-    version = "^0.2.1",
-    build = 'cargo build --locked --release --bin fleet && mkdir -p "$AMBER_PREFIX/bin" && install -m 755 "${CARGO_TARGET_DIR:-target}/release/fleet" "$AMBER_PREFIX/bin/fleet"',
+  plugins = {
+    {
+      "andrew-bierman/rex-fleet",
+      main = "rex_fleet",
+      version = "^0.2.1",
+      build = 'cargo build --locked --release --bin fleet && mkdir -p "$AMBER_PREFIX/bin" && install -m 755 "${CARGO_TARGET_DIR:-target}/release/fleet" "$AMBER_PREFIX/bin/fleet"',
+    },
   },
 })
 ```
+
+If you installed Amber with Homebrew, replace the `dofile` path with the path printed by `brew info amber-rex` (for example `/opt/homebrew/opt/amber-rex/libexec/amber.lua`). If your `init.lua` already loads `amber` earlier, omit the `local amber = ...` line.
 
 Then verify:
 
