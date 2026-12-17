@@ -10,6 +10,8 @@ You have several machines running Rex and no way to ask "run this on all of them
 
 ## Install
 
+[Grok Bot Rex onboarding](docs/grok-bot-rex.md) covers the bot's local CLI setup, one-host pilot, and withdrawal.
+
 You need:
 
 - `Rex 1.0.1+` (API revision `>= 31`; Amber's CLI requires Rex API revision `>= 18`) on `PATH`, and `bash` on every target host. `rex --version` does not exist; check with `rex whoami --json` (see `rex_version` and `api_revision`).

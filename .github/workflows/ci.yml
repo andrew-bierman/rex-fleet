@@ -35,7 +35,9 @@ jobs:
         id: unit
         run: cargo test --locked --lib --bins --test cli --test docs
       - name: Installer test
-        run: bash tests/install.sh
+        run: |
+          bash tests/install.sh
+          bash tests/install-grok-rex.sh
       - name: Install verified Rex 1.0.1 (API 31)
         run: |
           cd "$RUNNER_TEMP"
