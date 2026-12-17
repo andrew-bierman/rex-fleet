@@ -53,7 +53,11 @@ fn readme_has_the_required_sections() {
     assert!(readme.contains("mise"), "install via mise");
 
     let reference = read("docs/REFERENCE.md");
-    for needle in ["## Commands and flags", "### Exit codes", "## Configuration"] {
+    for needle in [
+        "## Commands and flags",
+        "### Exit codes",
+        "## Configuration",
+    ] {
         assert!(
             reference.contains(needle),
             "docs/REFERENCE.md is missing {needle:?}"
@@ -74,7 +78,10 @@ fn readme_has_the_required_sections() {
             "docs/LIMITATIONS.md is missing {needle:?}"
         );
     }
-    assert!(limitations.contains("MANUAL"), "the manual trial must be marked");
+    assert!(
+        limitations.contains("MANUAL"),
+        "the manual trial must be marked"
+    );
 }
 
 #[test]
