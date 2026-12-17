@@ -280,7 +280,6 @@ Tested by running it: unit tests for classification, parsing, selection, sanitis
 - [rex-ledger](https://github.com/andrew-bierman/rex-ledger): activity ledger. It can import fleet's run records.
 - [rex-status](https://github.com/andrew-bierman/rex-status): shell wrappers that report progress of long-running tools to your Rex tab.
 - [rex-worktree-ops](https://github.com/andrew-bierman/rex-worktree-ops): per-worktree runtime isolation.
-- [rex-broadcast](https://github.com/andrew-bierman/rex-broadcast): send text or a command to several panes at once.
 - [rex-composer](https://github.com/andrew-bierman/rex-composer): multi-line command composer.
 - [rex-blocks](https://github.com/andrew-bierman/rex-blocks): command blocks in a small terminal UI beside the pane.
 - [rex-markdown](https://github.com/andrew-bierman/rex-markdown): read your repo's Markdown beside your terminal.
