@@ -2,7 +2,7 @@
 
 `fleet run -- COMMAND` runs one command on all your Rex hosts at once and reports `ok`, `failed`, `unreachable`, `timeout` or `skipped` for each one.
 
-Hosts sleep, drop off the tailnet or fail, so partial failure is normal. A dead host never stalls the run, every host gets one result, and the Rex sessions `fleet` creates are cleaned up afterwards.
+Hosts sleep, drop off the tailnet or fail, so partial failure is normal. A dead host never stalls the run, every host gets one result, and `fleet` cleans up the Rex sessions it creates afterwards.
 
 ## Install
 
@@ -10,13 +10,7 @@ Needs Rex `1.0.1+` with at least one host in `rex hosts list`, `bash` on every t
 
 ### With Amber (recommended)
 
-Install with [Amber](https://github.com/rawnly/amber):
-
-```sh
-amber install andrew-bierman/rex-fleet
-```
-
-Add `rex-fleet` to your `~/.config/rex/init.lua` (`main = "rex_fleet"` is required):
+Add `rex-fleet` to `~/.config/rex/init.lua` for [Amber](https://github.com/rawnly/amber) (`main = "rex_fleet"` is required):
 
 ```lua
 local amber = dofile(os.getenv("HOME") .. "/.local/share/rex/amber/amber.lua")
@@ -35,9 +29,11 @@ amber.setup({
 
 If you installed Amber with Homebrew, replace the `dofile` path with the path printed by `brew info amber-rex` (for example `/opt/homebrew/opt/amber-rex/libexec/amber.lua`). If your `init.lua` already loads `amber` earlier, omit the `local amber = ...` line.
 
-Verify:
+Reload Rex so it reads the new plugin spec, install with Amber, and verify:
 
 ```sh
+rex config reload
+amber install andrew-bierman/rex-fleet
 rex config check && fleet --version
 ```
 
@@ -80,7 +76,12 @@ ok 2  failed 0  unreachable 1  timeout 0  skipped 0
 - `stdout` and `stderr` are merged; very long output keeps the tail and is flagged `truncated`.
 - If `fleet` is killed with `SIGKILL`, a `fleet-<random>` session can be left on a host (`rex -S HOST kill SESSION`).
 
-Flags, exit codes, configuration and rollback: [docs/REFERENCE.md](docs/REFERENCE.md). Design, limitations and manual one-host trial: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), [docs/DESIGN.md](docs/DESIGN.md). Grok Bot onboarding: [docs/grok-bot-rex.md](docs/grok-bot-rex.md).
+## Documentation
+
+- [Reference](docs/REFERENCE.md) for flags, exit codes, configuration, and rollback.
+- [Limitations](docs/LIMITATIONS.md) for how `fleet` works, untested areas, and the manual one-host trial.
+- [Design](docs/DESIGN.md) for architecture, classification rules, and prior art.
+- [Grok Bot onboarding](docs/grok-bot-rex.md) for account-local Rex setup.
 
 ## License
 

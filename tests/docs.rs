@@ -85,6 +85,31 @@ fn readme_has_the_required_sections() {
 }
 
 #[test]
+fn readme_amber_install_steps_are_ordered_correctly() {
+    let readme = read("README.md");
+    let amber_start = readme
+        .find("### With Amber")
+        .expect("README is missing ### With Amber section");
+    let amber = &readme[amber_start..];
+    let spec_idx = amber
+        .find("```lua")
+        .expect("README ### With Amber is missing Lua plugin spec");
+    let reload_idx = amber
+        .find("rex config reload")
+        .expect("README ### With Amber is missing `rex config reload`");
+    let install_idx = amber
+        .find("amber install andrew-bierman/rex-fleet")
+        .expect("README ### With Amber is missing `amber install andrew-bierman/rex-fleet`");
+    let check_idx = amber
+        .find("rex config check")
+        .expect("README ### With Amber is missing `rex config check`");
+    assert!(
+        spec_idx < reload_idx && reload_idx < install_idx && install_idx < check_idx,
+        "README ### With Amber steps must be ordered: init.lua spec ({spec_idx}) -> rex config reload ({reload_idx}) -> amber install ({install_idx}) -> rex config check ({check_idx})"
+    );
+}
+
+#[test]
 fn design_has_prior_art_and_cites_the_rex_docs_for_every_rex_command() {
     let design = read("docs/DESIGN.md");
     assert!(design.contains("## Prior art and libraries"));
