@@ -20,7 +20,7 @@ amber.setup({
     {
       "andrew-bierman/rex-fleet",
       main = "rex_fleet",
-      version = "^0.2.1",
+      version = "^0.3.0",
       build = 'cargo build --locked --release --bin fleet && mkdir -p "$AMBER_PREFIX/bin" && install -m 755 "${CARGO_TARGET_DIR:-target}/release/fleet" "$AMBER_PREFIX/bin/fleet"',
     },
   },
