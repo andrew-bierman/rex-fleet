@@ -174,18 +174,32 @@ def main():
                     raise AssertionError(f"Unexpected config check JSON: {check_json}")
 
                 run_cmd(["rex", "config", "reload"], env=env)
-                run_cmd(["amber", "install", "--plain"], env=env, timeout=600)
+                run_cmd(["amber", "install", "andrew-bierman/rex-fleet", "--plain"], env=env, timeout=600)
 
-                list_out = run_cmd(["amber", "list", "--plain"], env=env).stdout
-                if "No plugins declared" in list_out or "andrew-bierman/rex-fleet" not in list_out:
-                    raise AssertionError(f"Unexpected amber list output:\n{list_out}")
+                plugins = json.loads(run_cmd(["amber", "list", "--json"], env=env).stdout)
+                matches = [p for p in plugins if p.get("name") == "andrew-bierman/rex-fleet"]
+                if len(matches) != 1:
+                    raise AssertionError(f"Unexpected amber list JSON:\n{plugins}")
+                plugin = matches[0]
+                if (
+                    plugin.get("installed") is not True
+                    or plugin.get("load_status") != "loaded"
+                    or plugin.get("needs_build") is not False
+                    or plugin.get("dirty") is not False
+                ):
+                    raise AssertionError(f"Plugin did not install/load cleanly: {plugin}")
 
                 fleet_bin = root / "data/rex/plugins/.amber/bin/fleet"
                 if not (fleet_bin.is_file() and os.access(fleet_bin, os.X_OK)):
                     raise AssertionError(f"Missing built fleet binary at {fleet_bin}")
-                ver_out = run_cmd([str(fleet_bin), "--version"], env=env).stdout
-                if not ver_out.strip():
-                    raise AssertionError("fleet --version returned empty output")
+                path_check = run_cmd(
+                    ["sh", "-c", 'eval "$(amber init sh)" && command -v fleet && fleet --version'],
+                    env=env,
+                ).stdout.splitlines()
+                if len(path_check) < 2 or Path(path_check[0]).resolve() != fleet_bin.resolve():
+                    raise AssertionError(f"amber init sh did not resolve fleet to {fleet_bin}: {path_check}")
+                if not path_check[1].startswith("fleet "):
+                    raise AssertionError(f"Unexpected fleet --version output: {path_check[1]!r}")
             except Exception:
                 log.seek(0)
                 sys.stderr.write(log.read())

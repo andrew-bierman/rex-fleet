@@ -29,11 +29,12 @@ amber.setup({
 
 If you installed Amber with Homebrew, replace the `dofile` path with the path printed by `brew info amber-rex` (for example `/opt/homebrew/opt/amber-rex/libexec/amber.lua`). If your `init.lua` already loads `amber` earlier, omit the `local amber = ...` line.
 
-Reload Rex so it reads the new plugin spec, install with Amber, and verify:
+Reload Rex so it reads the new plugin spec, install with Amber, and verify (add `eval "$(amber init bash)"` or `zsh` to your shell profile so `fleet` stays on `PATH`):
 
 ```sh
 rex config reload
 amber install andrew-bierman/rex-fleet
+eval "$(amber init sh)"
 rex config check && fleet --version
 ```
 
