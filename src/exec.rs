@@ -221,10 +221,15 @@ pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
         capture_output(ctx, host, &session.session_id, &block, &mut res).await;
     }
 
-    // A timed-out command is still running, so it is always killed (it would leak a session
-    // otherwise); `--keep-panes` keeps the finished ones.
-    if res.state == State::Timeout || !ctx.keep_panes {
-        match kill_session(ctx, host, &session.session_id).await {
+    // `--keep-panes` keeps only sessions whose command finished. Without a known exit code
+    // (timeout, failed wait, closed block) it may still be running and would leak a session.
+    if res.exit_code.is_none() || !ctx.keep_panes {
+        // One retry here, so a transient failure does not report a dead session as left running.
+        let mut kill = kill_session(ctx, host, &session.session_id).await;
+        if kill.is_err() {
+            kill = kill_session(ctx, host, &session.session_id).await;
+        }
+        match kill {
             Ok(()) => res.killed = true,
             Err(e) => {
                 res.kill_error = Some(crate::sanitize::truncate_chars(

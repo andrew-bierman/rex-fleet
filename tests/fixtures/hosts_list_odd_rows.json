@@ -1,0 +1,12 @@
+{
+  "_note": "INVENTED rows that must not fail the whole list: a flat row whose `host` is a string, a null label, a wrapped registry row, a non-string label, a row that is not an object, and a wrapped row whose label sits beside `host`.",
+  "hosts": [
+    {"label": "alpha", "host": "alpha.example.ts.net"},
+    {"label": null, "endpoints": ["nolabel.example.ts.net"]},
+    {"from": "local", "host": {"label": "bravo", "endpoints": ["bravo.example.ts.net"]}},
+    {"label": 7},
+    "delta",
+    {"label": "charlie", "host": {"endpoints": ["charlie.example.ts.net"]}}
+  ],
+  "warnings": []
+}

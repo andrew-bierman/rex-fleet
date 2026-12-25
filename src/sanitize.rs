@@ -61,8 +61,16 @@ fn clean(s: &str, keep_layout: bool) -> String {
             c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
-            // Bidirectional overrides can make a line read differently than it is.
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+            // Bidirectional controls can make a line read differently than it is; zero-width
+            // and tag characters hide text; U+2028/2029 break a line without a newline.
+            '\u{061c}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
             c => out.push(c),
@@ -72,40 +80,33 @@ fn clean(s: &str, keep_layout: bool) -> String {
 }
 
 /// Consume the escape sequence that follows an ESC already taken from `chars`.
+///
+/// Every scan is bounded, so a truncated or hostile sequence cannot swallow the text after
+/// it: output that explains a failure must stay visible.
 fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    match chars.next() {
-        // CSI: parameters, then a final byte in 0x40..=0x7e.
+    match chars.peek() {
+        // CSI: parameter and intermediate bytes, then one final byte in 0x40..=0x7e.
         Some('[') => {
-            for c in chars.by_ref() {
-                if ('\x40'..='\x7e').contains(&c) {
-                    break;
-                }
-            }
+            chars.next();
+            while chars.next_if(|c| ('\x20'..='\x3f').contains(c)).is_some() {}
+            chars.next_if(|c| ('\x40'..='\x7e').contains(c));
         }
-        // OSC, DCS, SOS, PM, APC: a string that ends at BEL or ST (ESC \).
+        // OSC, DCS, SOS, PM, APC: a string that ends at BEL or ST (ESC \), and never runs
+        // past the end of its line. The ESC of ST is left for the caller, which strips it.
         Some(']' | 'P' | 'X' | '^' | '_') => {
-            while let Some(c) = chars.next() {
+            chars.next();
+            while let Some(c) = chars.next_if(|c| !matches!(c, '\n' | '\x1b')) {
                 if c == '\x07' {
                     break;
                 }
-                if c == '\x1b' {
-                    if chars.peek() == Some(&'\\') {
-                        chars.next();
-                    }
-                    break;
-                }
             }
         }
-        // nF escape: intermediates 0x20..=0x2f, then one final byte.
-        Some(c) if ('\x20'..='\x2f').contains(&c) => {
-            for c in chars.by_ref() {
-                if !('\x20'..='\x2f').contains(&c) {
-                    break;
-                }
-            }
+        // nF escape (intermediates 0x20..=0x2f, then a final byte) or a two-character
+        // escape such as ESC c or ESC 7. A control character or newline is never the final.
+        _ => {
+            while chars.next_if(|c| ('\x20'..='\x2f').contains(c)).is_some() {}
+            chars.next_if(|c| ('\x30'..='\x7e').contains(c));
         }
-        // Two-character escape such as ESC c or ESC 7.
-        Some(_) | None => {}
     }
 }
 
@@ -165,10 +166,76 @@ mod tests {
     }
 
     #[test]
-    fn unterminated_sequences_do_not_panic() {
+    fn unterminated_sequences_do_not_swallow_the_text_after_them() {
         assert_eq!(clean_text("a\x1b"), "a");
         assert_eq!(clean_text("a\x1b[31"), "a");
         assert_eq!(clean_text("a\x1b]0;never ends"), "a");
+        // A string sequence stops at the end of its line.
+        assert_eq!(
+            clean_text("step ok\n\x1b]\nERROR: disk full\nrm failed\n"),
+            "step ok\n\nERROR: disk full\nrm failed\n"
+        );
+        assert_eq!(clean_text("a\x1bP1$r\nERROR x"), "a\nERROR x");
+        assert_eq!(clean_line("a\x1b]0;t\nERROR x"), "a\\x0aERROR x");
+        // A CSI takes parameter bytes and one final byte, nothing else.
+        assert_eq!(clean_text("a\x1b[31\nERROR x"), "a\nERROR x");
+        assert_eq!(clean_text("a\x1b[38;5;1\x07b"), "a\\x07b");
+        assert_eq!(clean_text("a\x1b[?25lb"), "ab");
+        // A bare ESC, or one with only intermediates, does not eat a newline or a control.
+        assert_eq!(clean_text("a\x1b\nb"), "a\nb");
+        assert_eq!(clean_text("a\x1b\rb"), "a\\x0db");
+        assert_eq!(clean_text("a\x1b(\nb"), "a\nb");
+        assert_eq!(clean_text("a\x1b(Bb"), "ab");
+        // A new sequence may start right after an unterminated string.
+        assert_eq!(clean_text("a\x1b]0;t\x1b[31mred"), "ared");
+    }
+
+    #[test]
+    fn output_never_holds_a_raw_escape_or_control_byte() {
+        for hostile in [
+            "\x1b",
+            "\x1b\x1b\x1b[",
+            "\x1b]\x1b]\x1bP\x1b\\\x1b",
+            "x\x1b[\x1b]0;\x07\x1b_\n\x1b^\r\x1b(\x1b",
+            "a\u{9b}31m\u{9d}0;t\u{9c}\x00\x08\x0b\x7f",
+        ] {
+            for cleaned in [clean_text(hostile), clean_line(hostile)] {
+                assert!(
+                    cleaned
+                        .chars()
+                        .all(|c| matches!(c, '\n' | '\t') || !c.is_control()),
+                    "{hostile:?} -> {cleaned:?}"
+                );
+            }
+            assert!(!clean_line(hostile).contains(['\n', '\t']), "{hostile:?}");
+        }
+    }
+
+    #[test]
+    fn invisible_and_line_breaking_characters_are_escaped() {
+        assert_eq!(clean_line("a\u{2028}b\u{2029}c"), "a\\u{2028}b\\u{2029}c");
+        assert_eq!(
+            clean_text("\u{200e}a\u{200f}b\u{061c}"),
+            "\\u{200e}a\\u{200f}b\\u{061c}"
+        );
+        assert_eq!(
+            clean_text("p\u{200b}a\u{2060}w\u{feff}d"),
+            "p\\u{200b}a\\u{2060}w\\u{feff}d"
+        );
+        assert_eq!(
+            clean_text("x\u{e0001}\u{e0041}\u{e007f}y"),
+            "x\\u{e0001}\\u{e0041}\\u{e007f}y"
+        );
+        // Ordinary non-ASCII text, including the neighbours of the escaped ranges, is kept.
+        for plain in [
+            "héllo wörld",
+            "日本語 ✓ 🎄",
+            "👨\u{200d}👩\u{200d}👧 می\u{200c}خواهم",
+            "a\u{2010}b\u{2027}c\u{2030}",
+            "\u{e0080}",
+        ] {
+            assert_eq!(clean_text(plain), plain);
+        }
     }
 
     #[test]

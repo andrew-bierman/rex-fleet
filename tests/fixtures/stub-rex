@@ -1,0 +1,17 @@
+#!/bin/sh
+# A stand-in for `rex` used by tests/cli.rs (selected with FLEET_REX_BIN): it has no
+# server and no hosts. `hosts list` and `hosts check` print the files named by
+# FLEET_SHIM_HOSTS_LIST and FLEET_SHIM_HOSTS_CHECK; every other call fails, so a test
+# that got as far as starting a session would see it.
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = hosts ]; then
+    case "$arg" in
+      list) exec cat "${FLEET_SHIM_HOSTS_LIST:?}" ;;
+      check) exec cat "${FLEET_SHIM_HOSTS_CHECK:?}" ;;
+    esac
+  fi
+  prev="$arg"
+done
+echo "stub-rex: unsupported call: $*" >&2
+exit 2

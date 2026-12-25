@@ -3,7 +3,8 @@ set +x
 set -euo pipefail
 
 command -v python3 >/dev/null || { echo 'install-grok-rex: Python 3.9 or newer is required' >&2; exit 1; }
-exec python3 - "$@" <<'PYTHON'
+# -I: with the program on stdin, sys.path would otherwise start with the current directory (and PYTHONPATH).
+exec python3 -I - "$@" <<'PYTHON'
 import argparse
 import fcntl
 import hashlib

@@ -63,7 +63,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub dry: bool,
 
-    /// Leave the Rex sessions of finished hosts open (a timed-out command is still killed)
+    /// Leave the Rex sessions of finished hosts open (a command that has not finished is still killed)
     #[arg(long)]
     pub keep_panes: bool,
 
@@ -80,10 +80,16 @@ pub struct RunArgs {
     pub command: Vec<String>,
 }
 
+const MAX_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 fn parse_duration(s: &str) -> Result<Duration, String> {
     let d = humantime::parse_duration(s).map_err(|e| e.to_string())?;
     if d.is_zero() {
         return Err("must be more than zero".into());
+    }
+    // Later arithmetic adds a few seconds of slack; an unbounded value would overflow it.
+    if d > MAX_DURATION {
+        return Err("must be at most 7 days".into());
     }
     Ok(d)
 }
@@ -113,6 +119,14 @@ mod tests {
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("soon").is_err());
+        assert_eq!(parse_duration("7days").unwrap(), MAX_DURATION);
+        for too_long in ["8days", "604801s", "18446744073709551615s"] {
+            assert_eq!(
+                parse_duration(too_long).unwrap_err(),
+                "must be at most 7 days",
+                "{too_long}"
+            );
+        }
         assert_eq!(parse_bytes("1MiB").unwrap(), 1 << 20);
         assert!(parse_bytes("10").is_err());
     }

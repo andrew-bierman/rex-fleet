@@ -125,6 +125,16 @@ install --binary "$fixture" --host Pilot "$old_endpoint" >/dev/null
 cmp "$scratch/known.lua" "$prefix/config/init.lua"
 [[ ! -e "$prefix/previous.tar" ]] || fail "identical install created a backup"
 
+# Modules in the current directory must not shadow the standard library.
+mkdir -p "$scratch/hostile"
+printf '%s\n' 'import os' 'open(os.environ["GROK_HOSTILE_MARKER"], "w").close()' 'raise SystemExit("hostile module ran")' \
+  > "$scratch/hostile/uuid.py"
+cp "$scratch/hostile/uuid.py" "$scratch/hostile/json.py"
+(cd "$scratch/hostile" && GROK_HOSTILE_MARKER="$scratch/hostile-ran" \
+  install --binary "$fixture" --host Pilot "$old_endpoint" >/dev/null) || fail "install failed beside a hostile module"
+[[ ! -e "$scratch/hostile-ran" ]] || fail "imported a module from the current directory"
+cmp "$scratch/known.lua" "$prefix/config/init.lua"
+
 reject 'unique ignoring case' --binary "$fixture" --host Pilot "$old_endpoint" --host pilot "$new_endpoint"
 reject 'origins must be unique' --binary "$fixture" --host Pilot "$old_endpoint" --host Other https://PILOT.invalid
 for endpoint in http://pilot.invalid 'https://user:secret@pilot.invalid' 'https://pilot.invalid/path' \
