@@ -5,6 +5,7 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -1071,7 +1072,7 @@ fn a_new_that_hangs_after_creating_the_session_is_recovered_by_label() {
     let lab = lab_with_hosts(&["alpha"]);
     let mut cmd = lab.command(&["--yes", "--call-timeout", "1s", "--", "sleep", "300"]);
     cmd.env_remove("FLEET_SESSION_LABEL")
-        .env("FLEET_SHIM_NEW_HANG", "1");
+        .env("FLEET_SHIM_NEW_HANG", "30");
     let o = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(1), "{stdout}");
@@ -1238,7 +1239,7 @@ fn a_second_signal_during_new_names_the_session_it_may_leave() {
     let lab = lab_with_hosts(&["alpha"]);
     let mut child = lab
         .command(&["--yes", "--call-timeout", "60s", "--", "sleep", "300"])
-        .env("FLEET_SHIM_NEW_HANG", "1")
+        .env("FLEET_SHIM_NEW_HANG", "30")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -1463,4 +1464,110 @@ fn a_run_with_unfinished_hosts_queued_skips_them_when_interrupted() {
     for e in lab.events() {
         assert_eq!(e["error_kind"], "interrupted");
     }
+}
+
+#[test]
+fn a_lost_stderr_and_a_record_failure_do_not_leave_sessions_running() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha", "bravo"]);
+    // The first host to get there removes the records directory; the other is still running
+    // when fleet then fails to write a record and to say so.
+    let script = format!(
+        "if mkdir {0}/first; then rm -rf {0}/state/runs; else sleep 3; fi",
+        lab.root.display()
+    );
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let o = lab
+        .command(&["--yes", "--", "sh", "-c", &script])
+        .stderr(writer)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("ok 2  failed 0"), "{stdout}");
+    assert!(
+        lab.records().is_empty(),
+        "the record failure never happened"
+    );
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
+}
+
+#[test]
+fn a_failed_new_leaves_the_session_of_another_label_for_the_same_server_alone() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha", "bravo"]);
+    let o = lab
+        .command(&["--yes", "--", "sh", "-c", "sleep 4; echo done"])
+        .env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_FAIL_HOST", "alpha")
+        .env("FLEET_SHIM_NEW_SLOW_HOST", "bravo")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{stdout}");
+    let (alpha, bravo) = (lab.event("alpha"), lab.event("bravo"));
+    assert_eq!(alpha["state"], "failed", "{alpha}");
+    assert!(
+        alpha["orphans_killed"].as_array().is_none_or(Vec::is_empty),
+        "{alpha}"
+    );
+    assert_eq!(bravo["state"], "ok", "{bravo}");
+    assert_eq!(lab.output_of(&bravo).trim(), "done");
+    assert!(lab.servers[0].sessions().is_empty());
+}
+
+#[test]
+fn a_signal_ends_a_run_whose_summary_nobody_reads() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let script = "i=0; while [ $i -lt 2000 ]; do printf '%0100d\\n' $i; i=$((i+1)); done";
+    // A pipe holds 64 KiB, so printing 200 KB blocks until someone reads it.
+    let mut child = lab
+        .command(&["--yes", "--tail", "5000", "--", "sh", "-c", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !lab.records().iter().any(|r| r["kind"] == "run_finish") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never finished"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "printing did not block"
+    );
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let code = wait_exit(&mut child, Duration::from_secs(5));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(code, Some(130));
+}
+
+#[test]
+fn under_nohup_a_hangup_does_not_stop_the_run() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sh", "-c", "sleep 3; echo survived"]);
+    // SAFETY: signal(2) is async-signal-safe. This is what nohup does before it execs.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(lab.servers[0].wait_sessions(1, Duration::from_secs(20)));
+    unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
+    assert_eq!(wait_exit(&mut child, Duration::from_secs(30)), Some(0));
+    assert_eq!(lab.output_of(&lab.event("alpha")).trim(), "survived");
 }

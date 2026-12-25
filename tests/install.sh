@@ -49,6 +49,20 @@ git -C "$UP" -c user.name=t -c user.email=t@example.com commit -q --allow-empty 
 REF=main run >/dev/null
 [ "$(git -C "$W/src" rev-parse HEAD)" = "$(git -C "$UP" rev-parse main)" ] || fail "branch REF did not follow upstream"
 
+# A REF that is only a path in the checkout is refused, not taken as "nothing to change".
+if out="$(REF=Cargo.toml run)"; then fail "a REF that is a path was accepted: $out"; fi
+echo "$out" | grep -q "REF=Cargo.toml is not a tag, branch or commit" || fail "path REF message: $out"
+
+# A first clone killed during its checkout (files and a lock, but no index) is finished by a re-run.
+HOME="$W/home" git clone -q "$UP" "$W/killed"
+rm "$W/killed/.git/index"
+: > "$W/killed/.git/index.lock"
+printf 'half' > "$W/killed/Cargo.toml"
+out="$(HOME="$W/home" SRC_DIR="$W/killed" PREFIX="$W/prefix" REPO_URL="$UP" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)" ||
+  fail "a killed clone blocked the retry: $out"
+[ "$(git -C "$W/killed" describe --tags --exact-match HEAD)" = "v0.2.0" ] || fail "killed clone: wrong checkout"
+[ -z "$(git -C "$W/killed" status --porcelain)" ] || fail "killed clone: checkout is not clean"
+
 # No tags: falls back to the default branch.
 UP2="$W/untagged"
 git init -q -b main "$UP2"

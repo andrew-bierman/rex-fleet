@@ -3,6 +3,7 @@
 //! or inside here; nothing raw reaches the terminal.
 
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::Path;
 
 use bytesize::ByteSize;
@@ -40,10 +41,52 @@ pub struct PlanView<'a> {
     pub secret_hits: &'a [String],
 }
 
+/// Print to stderr. Not `eprint!`: that panics when stderr is closed or full, and a panic in
+/// the middle of a run would skip the session cleanup.
+pub fn err(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
+/// The command as one line that bash reads back as exactly `argv`. An argument with control
+/// or invisible characters is written as `$'...'`, so nothing that will run is hidden.
 pub fn shell_line(argv: &[String]) -> String {
-    let joined =
-        shlex::try_join(argv.iter().map(String::as_str)).unwrap_or_else(|_| argv.join(" "));
-    clean_line(&joined)
+    argv.iter()
+        .map(|arg| {
+            if clean_line(arg) == *arg
+                && let Ok(quoted) = shlex::try_quote(arg)
+            {
+                quoted.into_owned()
+            } else {
+                ansi_c_quote(arg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ansi_c_quote(arg: &str) -> String {
+    let mut out = String::from("$'");
+    for c in arg.chars() {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\\' | '\'' => {
+                out.push('\\');
+                out.push(c);
+            }
+            // Bytes, not `\u`: that depends on the locale, and bash 3.2 does not know it.
+            _ if clean_line(s) != *s => {
+                for b in s.bytes() {
+                    let _ = write!(out, "\\x{b:02x}");
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn host_lines(hosts: &[Planned]) -> String {
@@ -133,6 +176,10 @@ pub fn render_summary(
         .load_preset(UTF8_FULL_CONDENSED)
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(["HOST", "STATE", "EXIT", "TIME", "OUTPUT", "NOTE"]);
+    // A terminal that reports no width (some ptys say 0 columns) is not one column wide.
+    if table.width() == Some(0) {
+        table.set_content_arrangement(ContentArrangement::Disabled);
+    }
     for r in results {
         let output = if r.output_bytes == 0 {
             "-".to_string()
@@ -214,10 +261,10 @@ pub fn render_summary(
             if from > 0 {
                 let _ = writeln!(
                     out,
-                    "... {from} earlier lines in {}",
+                    "... {from} earlier lines {}",
                     r.output_ref
                         .as_deref()
-                        .map_or("the output file".into(), clean_line)
+                        .map_or("were not saved".into(), |f| format!("in {}", clean_line(f)))
                 );
             }
             for l in &lines[from..] {

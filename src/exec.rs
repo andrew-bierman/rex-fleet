@@ -27,20 +27,32 @@ struct RegistryInner {
     /// Every id this run was ever given, so orphan recovery never touches a session of ours
     /// that was deliberately kept (`--keep-panes`).
     seen: BTreeSet<String>,
-    /// Hosts with a `new` in flight: a session may exist there that has no id here yet.
-    creating: BTreeSet<String>,
+    /// Hosts with a `new` in flight, and its session label: a session may exist there that has
+    /// no id here yet.
+    creating: BTreeMap<String, String>,
 }
 
+type Pairs = Vec<(String, String)>;
+
 impl Registry {
-    pub fn creating(&self, host: &str) {
-        self.0.lock().unwrap().creating.insert(host.into());
+    pub fn creating(&self, host: &str, label: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .creating
+            .insert(host.into(), label.into());
     }
     /// The `new` on `host` is settled: registered, recovered or warned about.
     pub fn created(&self, host: &str) {
         self.0.lock().unwrap().creating.remove(host);
     }
-    pub fn hosts_creating(&self) -> Vec<String> {
-        self.0.lock().unwrap().creating.iter().cloned().collect()
+    /// Live sessions as (session, host) and creates in flight as (host, label), read together
+    /// so a `new` that returns right now is in one of them.
+    pub fn owed(&self) -> (Pairs, Pairs) {
+        let pairs =
+            |m: &BTreeMap<String, String>| m.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+        let g = self.0.lock().unwrap();
+        (pairs(&g.live), pairs(&g.creating))
     }
     pub fn add(&self, session: &str, host: &str) {
         let mut g = self.0.lock().unwrap();
@@ -52,15 +64,6 @@ impl Registry {
     }
     pub fn is_known(&self, session: &str) -> bool {
         self.0.lock().unwrap().seen.contains(session)
-    }
-    pub fn snapshot(&self) -> Vec<(String, String)> {
-        self.0
-            .lock()
-            .unwrap()
-            .live
-            .iter()
-            .map(|(s, h)| (s.clone(), h.clone()))
-            .collect()
     }
 }
 
@@ -77,6 +80,19 @@ pub struct Ctx {
     pub max_output: usize,
     pub cancel: CancellationToken,
     pub registry: Registry,
+}
+
+impl Ctx {
+    /// The label for the session of host number `idx`. A generated label is different on every
+    /// host: two Rex labels can name one server, and looking there for the session of a failed
+    /// `new` must not find the other one's.
+    fn label_for(&self, idx: usize) -> String {
+        if self.label_is_unique {
+            format!("{}-{}", self.session_label, idx + 1)
+        } else {
+            self.session_label.clone()
+        }
+    }
 }
 
 fn interrupted(host: &str, state: State) -> HostResult {
@@ -120,17 +136,17 @@ pub fn manual_cleanup(host: &str, label: &str, why: &str) -> String {
 
 /// After a `new` that failed, timed out or returned something unreadable, the server may
 /// still have created the session, and fleet was never given its id. Find sessions on that
-/// host carrying this run's label that fleet does not know, and kill them. The label is
-/// `fleet-<random>` per run, so this cannot reach another run's or a person's sessions.
+/// host carrying this label that fleet does not know, and kill them. The label is
+/// `fleet-<random>-<n>`, per run and host, so this cannot reach any other session.
 /// A `FLEET_SESSION_LABEL` can match sessions fleet did not create, so then nothing is
 /// killed by label. If the host cannot be asked, a kill fails or the label is not unique,
 /// say so, with the commands to finish the job by hand.
-async fn recover_orphans(ctx: &Ctx, host: &str, expired: bool, res: &mut HostResult) {
+async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, expired: bool, res: &mut HostResult) {
     if expired {
         // Give a `new` that was cut off a moment to land on the server before looking.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let manual = |why: &str| manual_cleanup(host, &ctx.session_label, why);
+    let manual = |why: &str| manual_cleanup(host, label, why);
     if !ctx.label_is_unique {
         res.orphan_warning = Some(manual(
             "FLEET_SESSION_LABEL is set, so fleet cannot tell it from other sessions",
@@ -138,9 +154,7 @@ async fn recover_orphans(ctx: &Ctx, host: &str, expired: bool, res: &mut HostRes
         return;
     }
     let listed = match ctx.rex.sessions(host).await {
-        Ok(o) if o.success() => {
-            crate::rex::sessions_with_label(&o.stdout_text(), &ctx.session_label)
-        }
+        Ok(o) if o.success() => crate::rex::sessions_with_label(&o.stdout_text(), label),
         _ => None,
     };
     let Some(found) = listed else {
@@ -159,13 +173,13 @@ async fn recover_orphans(ctx: &Ctx, host: &str, expired: bool, res: &mut HostRes
     }
 }
 
-pub async fn run_host(ctx: &Ctx, host: &str) -> HostResult {
-    let res = run_host_inner(ctx, host).await;
+async fn run_host(ctx: &Ctx, host: &str, label: &str) -> HostResult {
+    let res = run_host_inner(ctx, host, label).await;
     ctx.registry.created(host);
     res
 }
 
-async fn run_host_inner(ctx: &Ctx, host: &str) -> HostResult {
+async fn run_host_inner(ctx: &Ctx, host: &str, label: &str) -> HostResult {
     if ctx.cancel.is_cancelled() {
         return interrupted(host, State::Skipped);
     }
@@ -173,13 +187,9 @@ async fn run_host_inner(ctx: &Ctx, host: &str) -> HostResult {
     let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut res = HostResult::new(host, State::Failed);
 
-    ctx.registry.creating(host);
+    ctx.registry.creating(host, label);
     // Not raced against cancellation: dropping `new` mid-flight could orphan a session.
-    let created = match ctx
-        .rex
-        .new_session(host, &ctx.session_label, &ctx.argv)
-        .await
-    {
+    let created = match ctx.rex.new_session(host, label, &ctx.argv).await {
         Ok(o) => o,
         Err(e) => {
             res.duration_ms = elapsed();
@@ -189,7 +199,7 @@ async fn run_host_inner(ctx: &Ctx, host: &str) -> HostResult {
     if !created.success() {
         // At a server limit the create was refused, so there is nothing to look for.
         if !is_cap_error(&created.stderr) {
-            recover_orphans(ctx, host, created.guard_expired, &mut res).await;
+            recover_orphans(ctx, host, label, created.guard_expired, &mut res).await;
         }
         res.duration_ms = elapsed();
         return if created.guard_expired {
@@ -206,7 +216,7 @@ async fn run_host_inner(ctx: &Ctx, host: &str) -> HostResult {
     let session = match NewSession::parse(&created.stdout_text()) {
         Ok(s) => s,
         Err(e) => {
-            recover_orphans(ctx, host, false, &mut res).await;
+            recover_orphans(ctx, host, label, false, &mut res).await;
             res.duration_ms = elapsed();
             return res.with_error(ErrorKind::Protocol, format!("{e:#}"));
         }
@@ -297,8 +307,13 @@ async fn capture_output(ctx: &Ctx, host: &str, session: &str, block: &str, res: 
     };
     match ctx.rex.capture(host, session, block, ctx.max_output).await {
         Ok(o) if o.success() => {
-            let text = o.stdout_text();
+            let mut text = o.stdout_text();
             res.truncated = o.truncated();
+            // Each invalid byte became a three-byte U+FFFD, so the text can be over the cap again.
+            if text.len() > ctx.max_output {
+                text.drain(..text.ceil_char_boundary(text.len() - ctx.max_output));
+                res.truncated = true;
+            }
             res.scrollback_possibly_dropped = o.stdout_lines >= SCROLLBACK_WARN_LINES;
             // `rex capture` ends its output with a newline even when the screen is blank.
             if text.is_empty() || text == "\n" {
@@ -333,7 +348,7 @@ async fn capture_output(ctx: &Ctx, host: &str, session: &str, block: &str, res: 
 pub async fn cleanup(ctx: &Arc<Ctx>, parallel: usize) -> HashMap<String, Result<(), String>> {
     let sem = Arc::new(Semaphore::new(parallel.max(1)));
     let mut set = JoinSet::new();
-    for (session, host) in ctx.registry.snapshot() {
+    for (session, host) in ctx.registry.owed().0 {
         let (ctx, sem) = (ctx.clone(), sem.clone());
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
@@ -398,7 +413,7 @@ pub async fn fan_out(
         let (c, h) = (ctx.clone(), host.clone());
         let handle = set.spawn(async move {
             let _permit = permit;
-            (idx, run_host(&c, &h).await)
+            (idx, run_host(&c, &h, &c.label_for(idx)).await)
         });
         names.insert(handle.id(), idx);
     }

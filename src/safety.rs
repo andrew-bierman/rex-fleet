@@ -1,6 +1,6 @@
 //! Guard rails that apply before anything runs anywhere.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -42,12 +42,17 @@ pub fn prepare_command(args: &[String]) -> Result<Prepared, String> {
 // The name may be a quoted JSON key, itself escaped inside a script (`\"password\":`).
 // The value must start with a real character: `grep 'auth: ' file` has only a closing quote there.
 static SECRET_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(token|passw(?:or)?d|secret|(?:api|access|private)[_-]?key|auth|credential)([a-z0-9_-]*)(?:\\?["'])?\s*[=:]\s*(["']?[^\s"'])"#)
+    Regex::new(r#"(?i)(token|passphrase|passw(?:or)?d|secret|(?:api|access|private)[_-]?key|auth|credential)([a-z0-9_-]*)((?:\\?["'])?\s*[=:]\s*)(["']?[^\s"'])"#)
         .expect("static regex")
+});
+// `DB_PASS=` and `MYSQL_PWD=`. Too short a word to look for outside a variable name, and a
+// value that starts with `/` is a directory.
+static SHORT_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\b[A-Z0-9_]*_(?:PASS|PWD)=(["']?[^\s"'/])"#).expect("static regex")
 });
 // Group 1 marks a switch such as `--no-password` or `--ask-password`, which takes no secret.
 static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^--?(?:(no|ask|skip)[_-])?(?:[a-z0-9]+[_-])*(?:token|passw(?:or)?d|secret|(?:api|access|private|secret)[_-]?key|auth(?:[_-]?(?:token|pass|key))?|authorization|credentials?)$")
+    Regex::new(r"(?i)^--?(?:(no|ask|skip)[_-])?(?:[a-z0-9]+[_-])*(?:token|pass(?:phrase|w(?:or)?d)?|secret|(?:api|access|private|secret)[_-]?key|auth(?:[_-]?(?:token|pass|key))?|authorization|credentials?)$")
         .expect("static regex")
 });
 static BEARER: LazyLock<Regex> =
@@ -56,7 +61,7 @@ static BEARER: LazyLock<Regex> =
 static AUTH_SCHEME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)^["']?(?:bearer|basic|token)\s+"#).expect("static regex"));
 static KNOWN_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.)")
+    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|npm_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,}|tskey-[a-z]+-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35})|-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\n)*[A-Za-z0-9+/]{16}")
         .expect("static regex")
 });
 // A password that starts with `$` is a shell expansion, not a literal.
@@ -65,6 +70,13 @@ static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LONG_BLOB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+=_-]{32,}$").expect("static regex"));
+// Long arguments that are names: a UUID, or plain words and numbers joined by dashes.
+static LONG_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|(?:[a-z]+|[0-9]{1,8})(?:[-_](?:[a-z]+|[0-9]{1,8})){2,})$")
+        .expect("static regex")
+});
+static COMMIT_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("static regex"));
 
 /// Whether a name built from a secret keyword and what follows it really names a secret:
 /// not a count (`max_tokens`), an author, an `...Authentication` switch, or a file to read.
@@ -77,7 +89,37 @@ fn names_a_secret(keyword: &str, tail: &str) -> bool {
     let author = keyword == "auth" && tail.starts_with("or") && !tail.starts_with("ori");
     let switch = format!("{keyword}{tail}").ends_with("authentication");
     let file = tail.ends_with("file") || tail.ends_with("path");
-    !(count || author || switch || file)
+    let tokenizer = keyword == "token" && tail.starts_with("iz");
+    !(count || author || switch || file || tokenizer)
+}
+
+/// `yes`, `off` and the like: a setting about secrets (`GSSAPIDelegateCredentials=no`).
+fn is_switch_value(value: &str) -> bool {
+    let word = value
+        .trim_start_matches(['"', '\''])
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    ["yes", "no", "true", "false", "on", "off"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
+        && value
+            .trim_matches(['"', '\''])
+            .chars()
+            .nth(word.len())
+            .is_none_or(|c| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|' | ')' | ',' | '}')
+            })
+}
+
+/// The value is not a secret itself: read on the host, a yes/no setting, or the path of a key.
+fn is_harmless_value(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let key_path = name.contains("private")
+        && value
+            .trim_start_matches(['"', '\''])
+            .starts_with(['/', '~', '.']);
+    is_shell_expansion(value) || is_switch_value(value) || key_path
 }
 
 /// `$(...)`, `${...}`, `$NAME` or backticks: the secret is read on the host, not carried here.
@@ -104,13 +146,64 @@ fn has_bearer_token(arg: &str) -> bool {
 
 /// A secret-looking flag whose value, if it has one, is carried here and not read on the host.
 fn is_secret_flag_with(arg: &str, next: Option<&String>) -> bool {
-    is_secret_flag(arg) && !next.is_some_and(|value| is_shell_expansion(value))
+    is_secret_flag(arg) && !next.is_some_and(|value| is_harmless_value(arg, value))
+}
+
+/// `--pass=VALUE`, for the flag names the assignment rule is too careful to look for.
+fn is_secret_flag_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(flag, value)| {
+        !value.is_empty() && is_secret_flag(flag) && !is_harmless_value(flag, value)
+    })
+}
+
+/// Whether `words[i]` is a password by its place in a well-known command: `curl -u user:PW`,
+/// `sshpass -p PW`, `mysql -pPW`, `aws configure set aws_secret_access_key PW`.
+fn is_password_operand(words: &[String], i: usize) -> bool {
+    let word = &words[i];
+    // Only the command this word belongs to, not one before it in the same script.
+    let start = words[..i]
+        .iter()
+        .rposition(|w| w.ends_with([';', '|', '&']))
+        .map_or(0, |at| at + 1);
+    let before = &words[start..i];
+    let Some(prev) = before.last() else {
+        return false;
+    };
+    let runs = |names: &[&str]| {
+        before
+            .iter()
+            .any(|w| names.contains(&w.rsplit('/').next().unwrap_or(w)))
+    };
+    let literal = |v: &str| !v.is_empty() && !is_shell_expansion(v);
+    let user_password = matches!(prev.as_str(), "-u" | "--user" | "-U" | "--proxy-user")
+        && runs(&["curl"])
+        && word.split_once(':').is_some_and(|(_, pw)| literal(pw));
+    let attached = word.strip_prefix("-p").is_some_and(literal)
+        && (runs(&["mysql", "mysqldump", "mysqladmin", "mariadb"])
+            || prev.rsplit('/').next() == Some("sshpass"));
+    let separate = prev == "-p"
+        && before.len() > 1
+        && before[before.len() - 2].rsplit('/').next() == Some("sshpass")
+        && literal(word);
+    let aws =
+        matches!(prev.as_str(), "aws_secret_access_key" | "aws_session_token") && literal(word);
+    user_password || attached || separate || aws
 }
 
 fn has_secret_assignment(arg: &str) -> bool {
     let mut at = 0;
     while let Some(caps) = SECRET_ASSIGN.captures_at(arg, at) {
-        let (keyword, value) = (caps.get(1).expect("group 1"), caps.get(3).expect("group 3"));
+        let (keyword, value) = (caps.get(1).expect("group 1"), caps.get(4).expect("group 4"));
+        let value_text = &arg[value.start()..];
+        // `ghcr.io/org/auth:1.2` and `http://auth:8080` are a tag and a port, and `auth: down`
+        // is a sentence. A header or a JSON key has something else around its name.
+        let before_name = arg[..keyword.start()]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        let plain_auth = keyword.as_str().eq_ignore_ascii_case("auth")
+            && caps[2].is_empty()
+            && before_name.len() == keyword.start();
+        let not_a_name = (&caps[3] == ":" && before_name.ends_with('/'))
+            || (plain_auth && caps[3].starts_with(": "));
         // Only `auth` is common inside ordinary words (`oauth=`, `PubkeyAuth`), so only it
         // must start a word; `PGPASSWORD=` and `dbtoken=` name a secret wherever they sit.
         let starts_word = !keyword.as_str().eq_ignore_ascii_case("auth")
@@ -120,23 +213,30 @@ fn has_secret_assignment(arg: &str) -> bool {
                 .is_none_or(|before| !before.is_alphabetic());
         if starts_word
             && names_a_secret(keyword.as_str(), &caps[2])
-            && !is_shell_expansion(after_scheme(&arg[value.start()..]))
+            && !not_a_name
+            && !is_harmless_value(keyword.as_str(), after_scheme(value_text))
         {
             return true;
         }
         at = keyword.start() + 1;
     }
-    false
+    SHORT_ASSIGN.captures_iter(arg).any(|caps| {
+        let value = caps.get(1).expect("group 1");
+        !is_harmless_value("", &arg[value.start()..])
+    })
 }
 
 fn is_secret_flag(arg: &str) -> bool {
-    SECRET_FLAG
-        .captures(arg)
-        .is_some_and(|caps| caps.get(1).is_none())
+    // `ffmpeg -pass 1` counts passes.
+    arg != "-pass"
+        && SECRET_FLAG
+            .captures(arg)
+            .is_some_and(|caps| caps.get(1).is_none())
 }
 
 fn is_long_blob(arg: &str) -> bool {
     LONG_BLOB.is_match(arg)
+        && !LONG_NAME.is_match(arg)
         && arg.chars().any(|c| c.is_ascii_digit())
         && arg.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -156,8 +256,11 @@ fn script_carries(arg: &str) -> Option<&'static str> {
         let has_value = words
             .get(i + 1)
             .is_some_and(|next| !next.starts_with(['-', '<', '>', '|', '&', ';']));
-        if has_value && is_secret_flag_with(word, words.get(i + 1)) {
+        let flag_with_value = has_value && is_secret_flag_with(word, words.get(i + 1));
+        if flag_with_value || is_secret_flag_assignment(word) {
             Some("a secret-looking flag")
+        } else if is_password_operand(&words, i) {
+            Some("a password for a command")
         } else {
             script_carries(word)
         }
@@ -168,9 +271,12 @@ fn script_carries(arg: &str) -> Option<&'static str> {
 /// a guarantee: argv is visible in `ps` on the target and, unless redacted, in run records.
 pub fn secret_args(argv: &[String]) -> Vec<(usize, String)> {
     let mut hits = Vec::new();
+    let is_git = argv
+        .first()
+        .is_some_and(|c| c.rsplit('/').next() == Some("git"));
     for (i, arg) in argv.iter().enumerate() {
         let n = i + 1;
-        let why = if has_secret_assignment(arg) {
+        let why = if has_secret_assignment(arg) || is_secret_flag_assignment(arg) {
             format!("argument {n} looks like KEY=value for a secret")
         } else if is_secret_flag_with(arg, argv.get(i + 1)) {
             format!("argument {n} is a secret-looking flag")
@@ -180,7 +286,9 @@ pub fn secret_args(argv: &[String]) -> Vec<(usize, String)> {
             format!("argument {n} contains a token in a well-known format")
         } else if URL_USERINFO.is_match(arg) {
             format!("argument {n} contains a URL with a password")
-        } else if is_long_blob(arg) {
+        } else if is_password_operand(argv, i) {
+            format!("argument {n} is a password for a command")
+        } else if is_long_blob(arg) && !(is_git && COMMIT_ID.is_match(arg)) {
             format!("argument {n} is a long token-like string")
         } else if let Some(what) = script_carries(arg) {
             format!("argument {n} is a script carrying {what}")
@@ -214,8 +322,7 @@ pub fn redact(argv: &[String]) -> Vec<String> {
 }
 
 pub fn ask_yes_no(prompt: &str) -> bool {
-    eprint!("{prompt} [y/N] ");
-    let _ = std::io::stderr().flush();
+    crate::report::err(&format!("{prompt} [y/N] "));
     let mut line = String::new();
     if std::io::stdin().lock().read_line(&mut line).is_err() {
         return false;
@@ -341,6 +448,86 @@ mod tests {
             redact(&v(&["x", "--db-password", "hunter2", "ok"])),
             ["x", REDACTED, REDACTED, "ok"]
         );
+    }
+
+    #[test]
+    fn short_names_token_formats_and_password_operands_are_flagged() {
+        for bad in [
+            v(&["env", "DB_PASS=hunter2", "./run"]),
+            v(&["env", "MYSQL_PWD=hunter2", "mysql"]),
+            v(&["app", "--pass", "hunter2"]),
+            v(&["app", "--pass=hunter2"]),
+            v(&["gpg", "--passphrase", "hunter2", "-d", "f"]),
+            v(&["curl", "-u", "admin:hunter2", "https://x"]),
+            v(&["/usr/bin/curl", "--user", "admin:hunter2", "https://x"]),
+            v(&["sshpass", "-p", "hunter2", "ssh", "h", "uptime"]),
+            v(&["sshpass", "-phunter2", "ssh", "h", "uptime"]),
+            v(&["mysql", "-uroot", "-phunter2", "-e", "select 1"]),
+            v(&[
+                "aws",
+                "configure",
+                "set",
+                "aws_secret_access_key",
+                "wJalr/K7",
+            ]),
+            v(&["x", "npm_0123456789abcdef0123456789abcdef0123"]),
+            v(&["x", "glpat-0123456789abcdefghij"]),
+            v(&["x", "tskey-auth-kABC123CNTRL-abcdef0123"]),
+            v(&["x", "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0123"]),
+            v(&["bash", "-c", "cd /x && curl -u admin:hunter2 https://x"]),
+            v(&["bash", "-c", "app --pass=hunter2 --verbose"]),
+            v(&["bash", "-c", "DB_PASS='hunter2' ./run"]),
+        ] {
+            assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
+            assert!(!redact(&bad).join(" ").contains("hunter2"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn names_tags_settings_and_ids_are_not_flagged() {
+        for ok in [
+            v(&["docker", "pull", "ghcr.io/org/auth:1.2"]),
+            v(&["docker", "pull", "ghcr.io/org/token-service:1.2"]),
+            v(&["curl", "http://auth:8080/health"]),
+            v(&[
+                "bash",
+                "-c",
+                "systemctl is-active auth || echo \"auth: down\"",
+            ]),
+            v(&["env", "TOKENIZERS_PARALLELISM=false", "python", "x.py"]),
+            v(&[
+                "git",
+                "checkout",
+                "4be8542d0c1e7a9f3b2c6d8e5f4a1b0c9d8e7f6a",
+            ]),
+            v(&["docker", "logs", "my-app-production-web-service-01"]),
+            v(&["findmnt", "UUID", "123e4567-e89b-12d3-a456-426614174000"]),
+            v(&["ansible", "--private-key", "/home/u/.ssh/id", "x"]),
+            v(&["ssh", "-o", "GSSAPIDelegateCredentials=no", "h"]),
+            v(&["ffmpeg", "-pass", "1"]),
+            v(&["env", "OLD_PWD=/srv/app", "true"]),
+            v(&["grep", "-rl", "-----BEGIN RSA PRIVATE KEY-----", "/etc"]),
+            v(&["bash", "-c", "curl https://x; docker run -u 1000:1000 y"]),
+            v(&["bash", "-c", "curl -u \"me:$PW\" https://x"]),
+            v(&["bash", "-c", "mysql -p\"$PW\" -e 'select 1'"]),
+            v(&["mkdir", "-p", "a/b"]),
+        ] {
+            assert!(
+                secret_hits(&ok).is_empty(),
+                "{ok:?}: {:?}",
+                secret_hits(&ok)
+            );
+        }
+        // Close to the exceptions, but still secrets.
+        for bad in [
+            v(&["curl", "-H", "X-Auth: hunter2"]),
+            v(&["curl", "-d", "password: hunter2"]),
+            v(&["x", "4be8542d0c1e7a9f3b2c6d8e5f4a1b0c9d8e7f6a"]),
+            v(&["x", "TOKEN=nothing-to-see"]),
+            v(&["x", "TOKEN=no-really-secret"]),
+        ] {
+            assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
+        }
     }
 
     #[test]

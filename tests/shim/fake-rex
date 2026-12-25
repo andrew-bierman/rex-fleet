@@ -64,7 +64,20 @@ if [ -n "$host" ]; then
   if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_HANG:-}" ]; then
     # The server creates the session, then the call never returns.
     "$real" -S "$sock" --autostart=false "${pre[@]}" "$@" >/dev/null
-    exec sleep 300
+    exec sleep "$FLEET_SHIM_NEW_HANG"
+  fi
+  if [ "$sub" = new ] && [ "$host" = "${FLEET_SHIM_NEW_FAIL_HOST:-}" ]; then
+    # Creates nothing and fails, once the slow host below has its session.
+    sleep 1
+    echo "shim: new failed" >&2
+    exit 1
+  fi
+  if [ "$sub" = new ] && [ "$host" = "${FLEET_SHIM_NEW_SLOW_HOST:-}" ]; then
+    # The server creates the session, but the answer takes a while to arrive.
+    answer=$("$real" -S "$sock" --autostart=false "${pre[@]}" "$@") || exit
+    sleep 3
+    printf '%s\n' "$answer"
+    exit 0
   fi
   if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_TRUNCATE:-}" ]; then
     # The server creates the session, but the JSON comes back cut off.

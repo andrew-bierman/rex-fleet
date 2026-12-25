@@ -16,6 +16,8 @@ Usage: tests/e2e_rex.py FLEET_BINARY
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shutil
 import signal
 import subprocess
@@ -223,10 +225,99 @@ def test_each_label_reaches_its_own_server(fx):
 
 
 def test_arguments_arrive_unchanged(fx):
-    args = ["two words", "$HOME", "`id`", "a'b", 'c"d', "*", "", "semi;colon", "back\\slash", "--flag"]
+    args = ["two words", "$HOME", "`id`", "a'b", 'c"d', "*", "", "semi;colon", "back\\slash", "--flag",
+            "--", "-n", "\u00e9"]
     fx.fleet("--yes", "--hosts", "bravo", "--", "printf", "<%s>\\n", *args)
     events, _ = fx.last_run()
     equal(fx.output(events["bravo"]).splitlines(), [f"<{a}>" for a in args], "argv")
+
+
+def on_terminal(fx, args, prompt, keys, timeout=40):
+    """Run fleet on a terminal of its own and type `keys` once `prompt()` or its text is there."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(fx.root)
+            os.execve(fx.fleet_bin, [fx.fleet_bin, "run", *args], fx.env)
+        finally:
+            os._exit(127)
+    screen, typed, status = "", False, None
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:  # EIO: the other end is closed
+                    chunk = b""
+                if not chunk:
+                    break
+                screen += chunk.decode(errors="replace")
+            if not typed and (prompt() if callable(prompt) else prompt in screen):
+                os.write(fd, keys)
+                typed = True
+        while status is None and time.monotonic() < deadline:
+            done, raw = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = raw
+            else:
+                time.sleep(0.05)
+        check(status is not None, f"fleet did not exit on its terminal:\n{screen}")
+    finally:
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)
+    check(typed, f"never got to type {keys!r}:\n{screen}")
+    return os.waitstatus_to_exitcode(status), screen
+
+
+def run_ids(fx):
+    runs = fx.root / "fleet/runs"
+    return {json.loads(line)["run_id"] for path in runs.glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()}
+
+
+def test_confirmation_on_a_terminal(fx):
+    args = ["--hosts", "alpha", "--", "touch", str(fx.root / "confirmed")]
+    before = run_ids(fx)
+    # Enter alone, a refusal, anything that is not yes, and Ctrl-D.
+    for keys in (b"\n", b"n\n", b"yep\n", b"\x04"):
+        code, screen = on_terminal(fx, args, "[y/N]", keys)
+        equal(code, 64, f"answer {keys!r}:\n{screen}")
+        check("not confirmed; nothing ran" in screen, screen)
+    code, screen = on_terminal(fx, args, "[y/N]", b"\x03")
+    equal(code, -signal.SIGINT, f"Ctrl-C at the prompt:\n{screen}")
+    check(not (fx.root / "confirmed").exists(), "an unconfirmed command ran")
+    equal(run_ids(fx), before, "an unconfirmed run left records")
+
+    code, screen = on_terminal(fx, args, "[y/N]", b"y\n")
+    equal(code, 0, f"answer y:\n{screen}")
+    check((fx.root / "confirmed").exists(), "the confirmed command did not run")
+
+
+def test_ctrl_c_on_a_terminal_cleans_up(fx):
+    # The terminal signals fleet's whole process group, unlike kill(2) on fleet alone.
+    code, screen = on_terminal(
+        fx, ["--yes", "--hosts", "alpha,bravo", "--", "sleep", "300"],
+        lambda: fx.sessions("alpha") and fx.sessions("bravo"), b"\x03")
+    equal(code, 130, f"Ctrl-C during a run:\n{screen}")
+    events, finish = fx.last_run()
+    equal((finish["interrupted"], finish["exit"]), (True, 130), "run_finish")
+    equal({h: (e["error_kind"], e["killed"]) for h, e in events.items()},
+          {"alpha": ("interrupted", True), "bravo": ("interrupted", True)}, "events")
+
+
+def test_exit_code_of_mixed_results(fx):
+    # mkdir works for one of the two hosts only, whichever comes first.
+    for n, (first, second, want) in enumerate((
+        ("exit 0", "exit 3", 1),
+        ("exit 3", "sleep 60", 2),
+        ("exit 0", "sleep 60", 2),
+    )):
+        fx.fleet("--yes", "--hosts", "alpha,bravo", "--timeout", "2s", "--", "sh", "-c",
+                 f"if mkdir {fx.root}/mixed-{n} 2>/dev/null; then {first}; else {second}; fi", rc=want)
+        equal(fx.last_run()[1]["exit"], want, f"{first} with {second}")
 
 
 def test_failure_and_timeout(fx):
@@ -292,6 +383,9 @@ TESTS = [
     test_each_label_reaches_its_own_server,
     test_arguments_arrive_unchanged,
     test_failure_and_timeout,
+    test_exit_code_of_mixed_results,
+    test_confirmation_on_a_terminal,
+    test_ctrl_c_on_a_terminal_cleans_up,
     test_run_from_inside_a_rex_pane,
 ]
 

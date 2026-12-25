@@ -84,6 +84,8 @@ elif "start" in args:
     sock.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(sock))
+    if injected("start"):
+        sys.exit(1)  # A timed-out start: the socket is there, but nothing serves it.
     apply_config()
     crash("after-start")
     response = dict(started=True)
@@ -107,6 +109,8 @@ elif "list" in args:
     response = dict(hosts=rows, warnings=warnings, home=dict(
         this_machine=True, reached=not injected("unreached"), endpoint=endpoint))
 elif "stop" in args:
+    if not active.exists():
+        sys.exit("rex server is not running")
     sock.unlink()
     active.unlink()
     sys.exit(0)
@@ -200,6 +204,15 @@ prefix="$fresh" GROK_FIXTURE_FAILURE=stale reject 'differs from the managed decl
 for item in bin/rex config/init.lua installed.json run/server.sock; do
   [[ ! -e "$fresh/$item" ]] || fail "fresh rollback left $item"
 done
+
+# A start that fails and leaves a dead socket is reported as such, and a retry works.
+half="$HOME/half-started"
+prefix="$half" GROK_FIXTURE_FAILURE=start reject 'socket-only Rex start failed' \
+  --binary "$fixture" --host Pilot "$new_endpoint"
+for item in bin/rex config/init.lua installed.json install-journal.json; do
+  [[ ! -e "$half/$item" ]] || fail "rollback of a failed start left $item"
+done
+prefix="$half" install --binary "$fixture" --host Pilot "$new_endpoint" >/dev/null || fail "no retry after a failed start"
 
 install --binary "$next_fixture" --host Pilot "$new_endpoint" >/dev/null
 tar -xOf "$prefix/previous.tar" config/init.lua | cmp "$scratch/known.lua"

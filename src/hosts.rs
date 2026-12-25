@@ -76,6 +76,8 @@ pub fn select(all: &[HostEntry], selectors: &[String]) -> Result<Vec<HostEntry>>
         let glob = GlobBuilder::new(sel)
             .case_insensitive(true)
             .literal_separator(false)
+            // `web{,-1}` means `web` and `web-1`, as in a shell.
+            .empty_alternates(true)
             .build()
             .map_err(|e| {
                 anyhow::anyhow!(crate::sanitize::clean_line(&format!(
@@ -141,21 +143,39 @@ pub fn parse_hosts_check(json: &str) -> Result<Vec<(String, Reach)>> {
 }
 
 fn reach_of(row: &Value) -> Reach {
-    let detail = first_str(row, &["detail", "error", "message"]).unwrap_or("");
-    let status = first_str(row, &["status", "state"]);
+    let detail = ["detail", "error", "message"]
+        .iter()
+        .filter_map(|k| row.get(k)?.as_str())
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("");
+    let given = |k: &str| row.get(k).filter(|v| !v.is_null());
+    let statuses: Vec<&Value> = ["status", "state"].into_iter().filter_map(given).collect();
     let flag = row.get("reachable").and_then(Value::as_bool);
-    let says_reachable = status.is_some_and(|s| s.trim().eq_ignore_ascii_case("reachable"));
-    let reachable = match status {
-        Some(_) => says_reachable && flag != Some(false),
-        None => flag == Some(true),
+    // A status of the wrong type says something fleet cannot read. It is not a missing status.
+    let readable = statuses.iter().all(|v| v.is_string());
+    let says_reachable = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("reachable"))
     };
-    if reachable {
+    let all_reachable = statuses.iter().all(|v| says_reachable(v));
+    if readable && all_reachable && flag != Some(false) && (!statuses.is_empty() || flag.is_some())
+    {
         return Reach::Reachable;
     }
-    let status = if says_reachable {
-        "conflicting status (reachable, but reachable=false)"
+    let status = if !readable {
+        "unknown status"
+    } else if statuses.iter().any(|v| says_reachable(v)) {
+        if all_reachable {
+            "conflicting status (reachable, but reachable=false)"
+        } else {
+            "conflicting status (status and state disagree)"
+        }
     } else {
-        status.unwrap_or("unknown status")
+        statuses
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or("unknown status")
     };
     Reach::Unreachable(if detail.is_empty() {
         status.to_string()
@@ -179,6 +199,36 @@ mod tests {
                 label: l.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_read_or_disagrees_is_unreachable() {
+        let reach = |row: &str| reach_of(&serde_json::from_str(row).unwrap());
+        let down = |why: &str| Reach::Unreachable(why.into());
+        for row in [
+            r#"{"status":{"error":"down"},"reachable":true}"#,
+            r#"{"status":5,"reachable":true}"#,
+            r#"{"status":"","reachable":true}"#,
+            r#"{"status":""}"#,
+            "{}",
+        ] {
+            assert_eq!(reach(row), down("unknown status"), "{row}");
+        }
+        assert_eq!(
+            reach(r#"{"status":"reachable","state":"down"}"#),
+            down("conflicting status (status and state disagree)")
+        );
+        assert_eq!(
+            reach(r#"{"status":"down","detail":"","error":"real reason"}"#),
+            down("down: real reason")
+        );
+        for row in [
+            r#"{"status":null,"reachable":true}"#,
+            r#"{"state":" Reachable "}"#,
+            r#"{"status":"reachable","state":"reachable","reachable":true}"#,
+        ] {
+            assert_eq!(reach(row), Reach::Reachable, "{row}");
+        }
     }
 
     #[test]
@@ -257,6 +307,8 @@ mod tests {
         assert_eq!(pick("web-1,web-*"), ["web-1", "web-2"]);
         assert_eq!(pick("*").len(), 5);
         assert_eq!(pick("web-{1,2}"), ["web-1", "web-2"]);
+        assert_eq!(pick("alpha{,-1}"), ["alpha"]);
+        assert_eq!(pick("{web-1,}*2"), ["web-2"]);
         assert_eq!(pick("{alpha,db-*}, web-2"), ["alpha", "web-2", "db-1"]);
     }
 

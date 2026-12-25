@@ -383,7 +383,12 @@ def install(args, prefix, rows, target_platform):
                         run([binary, "--autostart=false", "--timeout", "5s", "-S", endpoint,
                              "server", "stop"], "stop newly started local Rex")
                 except InstallError:
-                    restored = False
+                    # A start that timed out can leave a socket with no server behind it. Then
+                    # there is nothing to stop, and the error to report is the start's own.
+                    try:
+                        restored = not server_status(binary, endpoint, recover_socket=sock)
+                    except (InstallError, OSError):
+                        restored = False
             for destination, original in reversed(changed):
                 try:
                     if original is None:

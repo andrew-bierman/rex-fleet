@@ -1,6 +1,8 @@
 //! Behaviour that needs no Rex server: help text, argument handling, and planning
 //! against a stub `rex` that only answers the host list and the reachability check.
 
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 fn fleet(args: &[&str]) -> (i32, String, String) {
@@ -259,4 +261,173 @@ fn an_absurd_duration_is_a_usage_error_not_a_panic() {
         assert!(err.contains("must be at most 7 days"), "{flag}: {err}");
         assert!(!err.contains("panicked"), "{flag}: {err}");
     }
+}
+
+#[test]
+fn a_closed_stderr_does_not_change_the_exit_code() {
+    for (args, want) in [
+        (&["run", "--"][..], 64),
+        (&["run", "--yes", "--", "true"][..], 70),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_fleet"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(writer)
+            .env("FLEET_REX_BIN", "/nonexistent/rex")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(want), "{args:?}");
+    }
+}
+
+#[test]
+fn the_dry_run_command_line_is_what_would_run() {
+    // Hidden, multi-line, quoted and empty arguments: bash must read back exactly these.
+    let args = [
+        "printf",
+        "echo safe\x1b]; touch pwned #\x07",
+        "two\nlines\tand 'quotes' \\ $HOME",
+        "",
+        "caf\u{e9} \u{202e}x\u{200b}",
+        "it's",
+        "!x",
+    ];
+    let mut argv = vec!["run", "--dry", "--"];
+    argv.extend(args);
+    let (code, out, err) = fleet_with_hosts("dry-argv", WEB_AND_DB, WEB_AND_DB_UP, &argv);
+    assert_eq!(code, 0, "{out}{err}");
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("command: "))
+        .unwrap();
+    assert!(
+        line.contains("touch pwned"),
+        "part of the command is hidden: {line}"
+    );
+    assert!(
+        !line.contains(['\x1b', '\x07', '\u{202e}', '\u{200b}']),
+        "{line:?}"
+    );
+    let o = Command::new("bash")
+        .args(["-c", &format!("printf '%s\\0' {line}")])
+        .output()
+        .unwrap();
+    let mut want = args.join("\0").into_bytes();
+    want.push(0);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&want),
+        "{line}"
+    );
+}
+
+#[test]
+fn an_unusable_session_label_is_refused_not_ignored() {
+    let long = "a".repeat(64);
+    for label in ["my session", "-x", long.as_str()] {
+        let o = Command::new(env!("CARGO_BIN_EXE_fleet"))
+            .args(["run", "--dry", "--", "uptime"])
+            .stdin(Stdio::null())
+            .env("FLEET_REX_BIN", "/nonexistent/rex")
+            .env("FLEET_SESSION_LABEL", label)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(64), "{label}: {err}");
+        assert!(err.contains("FLEET_SESSION_LABEL"), "{err}");
+    }
+}
+
+/// A stand-in rex on which every host works. `capture` prints 1000 bytes that are not UTF-8.
+const WORKING_REX: &str = r#"#!/bin/sh
+case "$*" in
+  *"hosts list"*) cat "$FLEET_SHIM_HOSTS_LIST" ;;
+  *"hosts check"*) cat "$FLEET_SHIM_HOSTS_CHECK" ;;
+  *" new "*) echo "{\"session_id\":\"session:$$\",\"initial_windows\":[{\"block_ids\":[\"block:$$\"]}]}" ;;
+  *" wait "*) sleep 1; echo '{"exit_code":0}' ;;
+  *" capture "*) head -c 1000 /dev/zero | tr '\0' '\377' ;;
+  *" kill "*) ;;
+  *) exit 1 ;;
+esac
+"#;
+
+/// Runs fleet over `n` hosts of `WORKING_REX` with a soft limit of `files` open files.
+fn fleet_over_working_hosts(name: &str, n: usize, files: u64, args: &[&str]) -> (i32, String) {
+    let dir = scratch(name);
+    let rows: Vec<String> = (0..n)
+        .map(|i| format!(r#"{{"label":"h{i}","status":"reachable"}}"#))
+        .collect();
+    std::fs::write(
+        dir.join("hosts.json"),
+        format!(r#"{{"hosts":[{}]}}"#, rows.join(",")),
+    )
+    .unwrap();
+    let rex = dir.join("rex");
+    std::fs::write(&rex, WORKING_REX).unwrap();
+    std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet"));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .env("FLEET_REX_BIN", &rex)
+        .env("FLEET_SHIM_HOSTS_LIST", dir.join("hosts.json"))
+        .env("FLEET_SHIM_HOSTS_CHECK", dir.join("hosts.json"))
+        .env("REX_FLEET_DIR", dir.join("state"));
+    // SAFETY: getrlimit and setrlimit are plain system calls on a local struct.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut lim = std::mem::zeroed::<libc::rlimit>();
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim);
+            lim.rlim_cur = files as libc::rlim_t;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+            Ok(())
+        });
+    }
+    let o = cmd.output().unwrap();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn a_low_open_file_limit_does_not_fail_hosts() {
+    let args = [
+        "run",
+        "--yes",
+        "--tail",
+        "0",
+        "--parallel",
+        "60",
+        "--",
+        "true",
+    ];
+    let (code, out) = fleet_over_working_hosts("open-files", 60, 100, &args);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("ok 60  failed 0"), "{out}");
+}
+
+#[test]
+fn output_that_is_not_utf8_stays_under_max_output() {
+    let args = [
+        "run",
+        "--yes",
+        "--tail",
+        "0",
+        "--max-output",
+        "1KiB",
+        "--",
+        "true",
+    ];
+    let (code, out) = fleet_over_working_hosts("not-utf8", 1, 256, &args);
+    assert_eq!(code, 0, "{out}");
+    let run = std::fs::read_dir(scratch_dir("not-utf8").join("state/out"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let saved = std::fs::metadata(run.path().join("h0.txt")).unwrap().len();
+    assert!((1000..=1024).contains(&saved), "{saved} bytes");
+    assert!(out.contains("(tail)"), "not flagged as truncated: {out}");
 }
