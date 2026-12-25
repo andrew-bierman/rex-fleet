@@ -52,10 +52,10 @@ One command: `fleet run [FLAGS] -- COMMAND`. Several arguments after `--` run ex
 | --- | --- | --- |
 | `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A comma inside braces separates glob alternates (`web-{1,2}`). A selector that matches nothing is an error before anything runs. |
 | `--timeout DURATION` | `60s` | How long to wait for the command on each host. On expiry the host is `timeout` and its session is killed. Durations are more than zero and at most 7 days. |
-| `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). |
+| `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). `rex` enforces it; if it does not answer, fleet gives up 5 seconds later. |
 | `--call-timeout DURATION` | `10s` | Limit for each short rex call (`new`, `capture`, `kill`). |
 | `--parallel N` | `8` | Hosts running at once (1 to 256). |
-| `--max-output SIZE` | `1MiB` | Most output kept per host. The tail is kept and the record says `truncated`. |
+| `--max-output SIZE` | `1MiB` | Most output kept per host, at least `1KiB`. The tail is kept and the record says `truncated`. |
 | `--tail LINES` | `10` | Lines of each host's output printed after the table (`0` for none). The full captured output is in the state directory. |
 | `--dry` | off | Print the plan and stop. Starts no session and writes no record. |
 | `--keep-panes` | off | Leave finished hosts' sessions open and list them. A command that has not finished (timed out, or its wait failed) is still killed, and Ctrl-C always kills what is still running. |
@@ -79,9 +79,9 @@ Do not put secrets on the command line. Arguments are visible in `ps` on the hos
 | 0 | Every host that ran finished `ok`. |
 | 1 | At least one host `failed` (the command exited nonzero, or a transport error, a closed block, a server cap). |
 | 2 | At least one host was `unreachable`, `timeout` or `skipped` (a selected host that never ran is not success). Wins over 1. |
-| 64 | Usage error or safety refusal: empty command, no `--yes` without a terminal, a selector matching nothing, no hosts, every host skipped. Nothing ran. |
+| 64 | Usage error or safety refusal: empty command, no `--yes` without a terminal (when there is a reachable host to run on), a selector matching nothing, no hosts, every host skipped. Nothing ran. |
 | 70 | Internal error, for example `rex` could not be started or its host list was not understood. |
-| 130 | Interrupted by SIGINT, SIGTERM or SIGHUP (a closed terminal or a dropped SSH connection). Sessions were killed and a `run_finish` record says `interrupted`. After a second signal fleet starts the kills, names any session it may leave behind and exits without a `run_finish` record. |
+| 130 | Interrupted by SIGINT, SIGTERM or SIGHUP (a closed terminal or a dropped SSH connection). Sessions were killed and a `run_finish` record says `interrupted`. After a second signal fleet starts the kills, names any session it may leave behind and exits without a `run_finish` record. A signal before the run starts (at the prompt, for example) ends fleet the usual way, with nothing to clean up. Under `nohup`, SIGHUP stays ignored. |
 
 Clap's own usage errors are mapped to 64 too, so 2 always means "a selected host was unreachable, timed out or was skipped".
 
@@ -93,6 +93,6 @@ There is no config file. Environment variables:
 | --- | --- | --- |
 | `FLEET_REX_BIN` | `rex` | The rex binary to call. The tests point it at a shim. |
 | `REX_FLEET_DIR` | `~/.local/state/rex-fleet/` | State directory for run records and captured output. |
-| `FLEET_SESSION_LABEL` | `fleet-<random>` | Label given to the sessions fleet creates. With an override, fleet cannot tell its own sessions from others by label, so after a `rex new` that did not return cleanly it prints a warning instead of killing a leftover session. |
+| `FLEET_SESSION_LABEL` | `fleet-<random>-<n>`, one per host | Label given to the sessions fleet creates: a letter or digit, then letters, digits, `.`, `_` or `-`, at most 63 in all. Anything else is refused (exit 64). With an override, fleet cannot tell its own sessions from others by label, so after a `rex new` that did not return cleanly it prints a warning instead of killing a leftover session. |
 
 Each real run appends JSON lines to `$REX_FLEET_DIR/runs/YYYY-MM-DD.jsonl` and saves each host's output under `$REX_FLEET_DIR/out/<run_id>/`. Directories are mode 0700 and files 0600; `runs/`, `out/` and a day file left looser by a restore or copy are tightened the next time they are used. The mode of the state directory itself is left as found. A dry run writes nothing. Fields and the mapping to [rex-ledger](https://github.com/andrew-bierman/rex-ledger) records are in [DESIGN.md](DESIGN.md#records).

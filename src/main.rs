@@ -1,5 +1,6 @@
 use clap::Parser;
 use rex_fleet::cli::{Cli, Cmd};
+use rex_fleet::report::err;
 use rex_fleet::run::{Fail, run};
 use rex_fleet::sanitize::clean_line;
 
@@ -19,11 +20,14 @@ async fn main() {
     let code = match run(args).await {
         Ok(code) => code,
         Err(Fail::Usage(msg)) => {
-            eprintln!("fleet: {}", clean_line(&msg));
+            err(&format!("fleet: {}\n", clean_line(&msg)));
             64
         }
         Err(Fail::Internal(e)) => {
-            eprintln!("fleet: internal error: {}", clean_line(&format!("{e:#}")));
+            err(&format!(
+                "fleet: internal error: {}\n",
+                clean_line(&format!("{e:#}"))
+            ));
             70
         }
     };

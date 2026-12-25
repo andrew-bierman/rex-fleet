@@ -75,7 +75,7 @@ ok 2  failed 0  unreachable 1  timeout 0  skipped 0
 
 - One command per run: no stdin, file transfer, retries or per-host arguments.
 - `stdout` and `stderr` are merged; very long output keeps the tail and is flagged `truncated`.
-- If `fleet` is killed with `SIGKILL`, a `fleet-<random>` session can be left on a host (`rex -S HOST kill SESSION`).
+- If `fleet` is killed with `SIGKILL`, a `fleet-<random>-<n>` session can be left on a host (`rex -S HOST kill SESSION`).
 
 ## Documentation
 

@@ -6,7 +6,7 @@
 //! ```
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -69,6 +69,7 @@ impl Store {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
@@ -76,6 +77,17 @@ impl Store {
         if file.metadata()?.permissions().mode() & 0o077 != 0 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("making {} private", path.display()))?;
+        }
+        // A write cut short by a full disk leaves half a line. Start on a new one, so that
+        // fragment cannot swallow this record too. Only under the lock: without it, another
+        // run's line that is just being written looks the same.
+        if file.lock().is_ok() && file.metadata()?.len() > 0 {
+            let mut last = [0u8];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                line.insert(0, '\n');
+            }
         }
         let written = file.write(line.as_bytes())?;
         if written != line.len() {
@@ -98,16 +110,18 @@ impl Store {
         let dir = self.root.join("out").join(run_id);
         mkdir_private(&dir)?;
         let tmp = dir.join(format!(".{host}.txt.tmp"));
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(text.as_bytes())?;
+        let saved = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .and_then(|()| fs::rename(&tmp, self.root.join(&rel)));
+        if let Err(e) = saved {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        fs::rename(&tmp, self.root.join(&rel))?;
         Ok(rel)
     }
 
@@ -174,6 +188,22 @@ mod tests {
             common: Common::new(1_795_499_300_000, "RUN", "machine"),
             kind: "host_event",
             n,
+        }
+    }
+
+    #[test]
+    fn a_half_written_line_does_not_swallow_the_next_record() {
+        let t = scratch();
+        let store = Store::open(t.path().to_path_buf()).unwrap();
+        let ts = 1_795_499_300_000;
+        fs::write(store.day_file(ts), "{\"v\":1,\"kind\":\"run_fi").unwrap();
+        store.append(ts, &line(1)).unwrap();
+        store.append(ts, &line(2)).unwrap();
+        let text = fs::read_to_string(store.day_file(ts)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for l in &lines[1..] {
+            serde_json::from_str::<serde_json::Value>(l).unwrap();
         }
     }
 

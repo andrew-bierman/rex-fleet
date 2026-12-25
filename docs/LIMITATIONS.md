@@ -22,7 +22,7 @@ Known limits:
 
 - One command per run. No stdin, file transfer, retries or per-host arguments. Each host runs the command once.
 - Output is what the terminal block shows, with stdout and stderr merged. Full-screen programs show only their current screen. Rex drops the oldest scrollback lines on very long output, so `fleet` keeps the tail and flags `truncated`. Redirect long output to a file in the command.
-- If `fleet` is killed with SIGKILL, the machine dies or a kill call fails, a session can be left on a host. `rex -S HOST ls` lists it and `rex -S HOST kill SESSION` removes it. `fleet` labels its sessions `fleet-<random>`.
+- If `fleet` is killed with SIGKILL, the machine dies or a kill call fails, a session can be left on a host. `rex -S HOST ls` lists it and `rex -S HOST kill SESSION` removes it. `fleet` labels its sessions `fleet-<random>-<n>`, one per host.
 - If `rex new` fails or times out on our side, the server may still have created a session. `fleet` looks for it by label and kills it. If that fails, or `FLEET_SESSION_LABEL` is set (another session may share that label), the summary prints a WARNING with the manual commands. A session that appears after that look is not covered.
 - If the host user's login shell startup files print something, it appears at the top of the captured output.
 - The command's arguments are visible in `ps` on the host and are saved in the run records (cut to 2000 bytes).

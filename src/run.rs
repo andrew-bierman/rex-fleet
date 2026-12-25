@@ -3,13 +3,13 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io::Write;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use serde::Serialize;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
 use crate::classify::describe;
@@ -17,7 +17,9 @@ use crate::cli::RunArgs;
 use crate::exec::{Ctx, Registry, fan_out, manual_cleanup};
 use crate::hosts::{self, HostEntry, Reach};
 use crate::records::{CMD_BYTES, Common, HostEvent, RunFinish, RunStart, truncate_cmd};
-use crate::report::{Disposition, PlanView, Planned, render_dry_run, render_plan, render_summary};
+use crate::report::{
+    Disposition, PlanView, Planned, err, render_dry_run, render_plan, render_summary,
+};
 use crate::result::{Counts, ErrorKind, HostResult, State};
 use crate::rex::{EXPECTED_API_REVISION, RexClient, whole_secs};
 use crate::safety;
@@ -41,6 +43,37 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
 }
 
+/// The label from `FLEET_SESSION_LABEL`, if set. An unusable one is refused: running under
+/// another label would hide the sessions from whoever looks for theirs.
+fn label_override() -> Result<Option<String>, Fail> {
+    let Some(raw) = std::env::var_os("FLEET_SESSION_LABEL").filter(|l| !l.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_str() {
+        Some(l) if valid_label(l) => Ok(Some(l.into())),
+        _ => Err(Fail::Usage(
+            "FLEET_SESSION_LABEL must start with a letter or digit and use at most 63 letters, digits, dots, dashes or underscores".into(),
+        )),
+    }
+}
+
+/// Every host in flight holds a few descriptors, and `--parallel 256` needs more than the 256
+/// that macOS allows by default. The hard limit stays as it is; failing here changes nothing.
+fn raise_open_file_limit() {
+    const WANTED: libc::rlim_t = 4096;
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only read or write the struct passed to them.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < WANTED {
+            lim.rlim_cur = WANTED.min(lim.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
 fn out(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
@@ -54,6 +87,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
             secret_hits.join("; ")
         )));
     }
+    let label_override = label_override()?;
     let bin = std::env::var_os("FLEET_REX_BIN")
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| "rex".into());
@@ -63,10 +97,10 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     if let Some(i) = &info
         && i.api_revision != EXPECTED_API_REVISION
     {
-        eprintln!(
-            "fleet: warning: rex api revision is {}, this build was written against {EXPECTED_API_REVISION}",
+        err(&format!(
+            "fleet: warning: rex api revision is {}, this build was written against {EXPECTED_API_REVISION}\n",
             i.api_revision
-        );
+        ));
     }
     let rex_version = info
         .as_ref()
@@ -106,7 +140,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let all_skipped = planned
         .iter()
         .all(|p| matches!(p.disposition, Disposition::Skipped { .. }));
-    eprint!("{}", render_plan(&view));
+    err(&render_plan(&view));
     if all_skipped {
         return Err(Fail::Usage(
             "every selected host was skipped; nothing ran".into(),
@@ -129,9 +163,6 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "unknown".into());
-    let label_override = std::env::var("FLEET_SESSION_LABEL")
-        .ok()
-        .filter(|l| valid_label(l));
     let label_is_unique = label_override.is_none();
     let session_label =
         label_override.unwrap_or_else(|| format!("fleet-{}", run_id[18..].to_lowercase()));
@@ -148,7 +179,9 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         cancel: CancellationToken::new(),
         registry: Registry::default(),
     });
-    let watcher = watch_signals(ctx.clone())?;
+    raise_open_file_limit();
+    let finished = CancellationToken::new();
+    watch_signals(ctx.clone(), finished.clone())?;
 
     let started = Instant::now();
     let recorder = Recorder {
@@ -203,7 +236,6 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     for (i, r) in run_idx.into_iter().zip(ran) {
         results[i] = Some(r);
     }
-    watcher.abort();
 
     let ordered: Vec<HostResult> = results.into_iter().flatten().collect();
     let counts = Counts::of(&ordered);
@@ -217,6 +249,8 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         exit,
         interrupted,
     });
+    // Printing can block for good (a paused pager), so from here one signal is enough to stop.
+    finished.cancel();
     out(&render_summary(
         &ordered,
         &counts,
@@ -229,6 +263,11 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
 
 async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fail> {
     let listed = rex.hosts_list().await.map_err(Fail::Internal)?;
+    if listed.guard_expired {
+        return Err(Fail::Internal(anyhow!(
+            "rex hosts list did not finish in time"
+        )));
+    }
     if !listed.success() {
         return Err(Fail::Internal(anyhow!(
             "rex hosts list failed: {}",
@@ -375,30 +414,72 @@ fn fold_reach(rows: Vec<(String, Reach)>) -> ReachMap {
     map
 }
 
-/// SIGINT, SIGTERM and SIGHUP (a closed terminal or a dropped SSH connection) all clean up.
-fn watch_signals(ctx: Arc<Ctx>) -> Result<tokio::task::JoinHandle<()>, Fail> {
-    let mk = |k| signal(k).map_err(|e| Fail::Internal(e.into()));
-    let mut int = mk(SignalKind::interrupt())?;
-    let mut term = mk(SignalKind::terminate())?;
-    let mut hup = mk(SignalKind::hangup())?;
-    Ok(tokio::spawn(async move {
-        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
-        // Not `eprintln!`: after SIGHUP the terminal may be gone and that write would panic.
-        let _ = writeln!(
-            std::io::stderr(),
-            "fleet: interrupted; cleaning up sessions (signal again to give up waiting)"
-        );
-        ctx.cancel.cancel();
-        tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
-        for (session, host) in ctx.registry.snapshot() {
+/// SIGINT, SIGTERM and SIGHUP (a closed terminal or a dropped SSH connection).
+struct Signals {
+    int: Signal,
+    term: Signal,
+    /// `None` under `nohup`, which starts fleet with SIGHUP ignored: it stays ignored.
+    hup: Option<Signal>,
+}
+
+impl Signals {
+    fn install() -> std::io::Result<Self> {
+        let hup = if sighup_is_ignored() {
+            None
+        } else {
+            Some(signal(SignalKind::hangup())?)
+        };
+        Ok(Self {
+            int: signal(SignalKind::interrupt())?,
+            term: signal(SignalKind::terminate())?,
+            hup,
+        })
+    }
+
+    async fn next(&mut self) {
+        let hup = async {
+            match &mut self.hup {
+                Some(hup) => hup.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! { _ = self.int.recv() => {}, _ = self.term.recv() => {}, _ = hup => {} }
+    }
+}
+
+fn sighup_is_ignored() -> bool {
+    // SAFETY: a null new action only reads the current one into `old`.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// The first signal cancels the run and cleans up; the second stops waiting for that. Once
+/// the run is `finished` there is nothing left to clean up, so any signal just exits.
+fn watch_signals(ctx: Arc<Ctx>, finished: CancellationToken) -> Result<(), Fail> {
+    let mut signals = Signals::install().map_err(|e| Fail::Internal(e.into()))?;
+    tokio::spawn(async move {
+        tokio::select! {
+            () = signals.next() => {
+                err("fleet: interrupted; cleaning up sessions (signal again to give up waiting)\n");
+                ctx.cancel.cancel();
+            }
+            () = finished.cancelled() => {}
+        }
+        signals.next().await;
+        let (live, creating) = ctx.registry.owed();
+        for (session, host) in live {
             ctx.rex.spawn_kill_detached(&host, &session);
         }
-        for host in ctx.registry.hosts_creating() {
-            let warning = manual_cleanup(&host, &ctx.session_label, "`rex new` was still running");
-            let _ = writeln!(std::io::stderr(), "fleet: WARNING: {warning}");
+        for (host, label) in creating {
+            let warning = manual_cleanup(&host, &label, "`rex new` was still running");
+            err(&format!("fleet: WARNING: {warning}\n"));
         }
         std::process::exit(130);
-    }))
+    });
+    Ok(())
 }
 
 /// Appends records for one run. A write failure warns once and never stops the run.
@@ -416,7 +497,9 @@ impl Recorder {
         if let Err(e) = self.store.append(ts, &record)
             && !self.warned.replace(true)
         {
-            eprintln!("fleet: warning: could not write run records: {e:#}");
+            err(&format!(
+                "fleet: warning: could not write run records: {e:#}\n"
+            ));
         }
     }
 

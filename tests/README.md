@@ -4,7 +4,7 @@
 - `mise run test:lua`: `tests/lua/setup_test.lua`, the Amber shim (needs `luajit`, no Rex).
 - `mise run test:e2e` (`scripts/e2e`): everything that needs `rex` on `PATH`. It fails when `rex` is missing.
   - `tests/e2e.rs`: real `fleet` and `rex` with fixture host lists, for failures a healthy server will not produce. Run alone with `cargo test`, it skips with a message when `rex` is missing.
-  - `tests/e2e_rex.py`: no shim. A real host registry, `rex config check`, `rex actions`, `rex do`, and `fleet` typed into a split pane.
+  - `tests/e2e_rex.py`: no shim. A real host registry, `rex config check`, `rex actions`, `rex do`, `fleet` typed into a split pane, and the confirmation prompt and Ctrl-C on a real terminal.
   - `tests/amber-readme-e2e.py`: the README's Amber snippet, verbatim, installing this checkout. Needs network for Amber itself.
 
 ## How the end-to-end tests stay safe

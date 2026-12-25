@@ -32,7 +32,7 @@ USAGE
   esac
   export PREFIX
   local release_tag='^v[0-9]+[.][0-9]+[.][0-9]+$'
-  local built=""
+  local built="" force=""
 
   command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
   command -v rex >/dev/null || echo "warning: rex not found on PATH (needed at runtime; see README)" >&2
@@ -45,8 +45,13 @@ USAGE
       echo "error: $SRC_DIR was cloned from ${origin:-<no origin>}, not $REPO_URL; set SRC_DIR elsewhere" >&2
       exit 1
     fi
+    # Without an index nothing was ever checked out: a first clone was killed half way. There
+    # are no edits to lose, so finish that checkout instead of calling its files changes.
+    if [ ! -e "$SRC_DIR/.git/index" ]; then
+      rm -f "$SRC_DIR/.git/index.lock"
+      force=-f
     # SRC_DIR is installer-owned; refuse to build over local edits rather than discard them.
-    if [ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no)" ]; then
+    elif [ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no)" ]; then
       echo "error: $SRC_DIR has local changes; commit or discard them (or set SRC_DIR elsewhere)" >&2
       exit 1
     fi
@@ -79,7 +84,12 @@ USAGE
   if git -C "$SRC_DIR" rev-parse -q --verify "refs/remotes/origin/$REF" >/dev/null; then
     TARGET="origin/$REF"
   fi
-  git -C "$SRC_DIR" -c advice.detachedHead=false checkout -q "$TARGET"
+  # Resolved first: `git checkout docs` would take a REF that is no revision for a path, change
+  # nothing and let the old checkout be built under the new name.
+  local commit
+  commit="$(git -C "$SRC_DIR" rev-parse -q --verify --end-of-options "$TARGET^{commit}")" ||
+    { echo "error: REF=$REF is not a tag, branch or commit of $REPO_URL" >&2; exit 1; }
+  git -C "$SRC_DIR" checkout -q ${force:+"$force"} --detach "$commit"
   # A release tag must point at the version it names, or `fleet --version` would disagree with it.
   local declared=""
   if [ -f "$SRC_DIR/Cargo.toml" ]; then

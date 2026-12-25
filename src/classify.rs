@@ -43,8 +43,13 @@ pub fn is_cap_error(stderr: &str) -> bool {
 }
 
 pub fn describe(stderr: &str, code: Option<i32>) -> String {
-    let first = stderr.lines().map(str::trim).find(|l| !l.is_empty());
-    let text = match (first, code) {
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let text = match (lines.next(), code) {
+        // `host "x" could not be reached:` puts the reason on the next line (OBSERVED, rex 1.0.1).
+        (Some(line), _) if line.ends_with(':') => match lines.next() {
+            Some(reason) => format!("{line} {reason}"),
+            None => line.to_string(),
+        },
         (Some(line), _) => line.to_string(),
         (None, Some(c)) => format!("rex exited with status {c} and no message"),
         (None, None) => "rex did not exit on its own".to_string(),
@@ -102,6 +107,17 @@ mod tests {
         assert_eq!(classify("", gone, Some(3)), Outcome::Closed);
         let lost = "Error: connecting to Rex server: host not found\n";
         assert!(matches!(classify("", lost, Some(4)), Outcome::Transport(_)));
+    }
+
+    #[test]
+    fn a_reason_on_the_line_after_a_colon_is_kept() {
+        let e = "Error: host \"bravo\" could not be reached:\n  unix:///s.sock: timed out\nmore\n";
+        assert_eq!(
+            describe(e, Some(4)),
+            "Error: host \"bravo\" could not be reached: unix:///s.sock: timed out"
+        );
+        assert_eq!(describe("Error: x\ny\n", Some(1)), "Error: x");
+        assert_eq!(describe("Error:\n", Some(1)), "Error:");
     }
 
     #[test]
