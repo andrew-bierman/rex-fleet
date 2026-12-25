@@ -1,0 +1,76 @@
+#!/bin/sh
+# A stand-in for `rex` used by tests/stub_e2e.rs (selected with FLEET_REX_BIN). It has no
+# server: every host is the same pretend server, whose sessions are directories under
+# FLEET_SHIM_DIR/sessions. That is enough for a whole `fleet run` (hosts list, hosts check,
+# new, wait, capture, kill, ls), so cleanup and failure paths run where no Rex is installed.
+#
+# - Every call is logged to FLEET_SHIM_DIR/calls.log as: host, subcommand, args.
+# - `hosts list` and `hosts check` print FLEET_SHIM_DIR/list.json and check.json.
+# - A test replaces one call by writing FLEET_SHIM_DIR/SUB.HOST.sh or SUB.sh (SUB is
+#   whoami, hosts-list, hosts-check, new, wait, capture, kill or ls). The hook is sourced
+#   with the call's arguments and may run `default_call "$@"` for the usual answer.
+dir="${FLEET_SHIM_DIR:?scratch directory required}"
+
+host=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) host="$2"; shift 2 ;;
+    --timeout) shift 2 ;;
+    --autostart=false) shift ;;
+    *) break ;;
+  esac
+done
+sub="${1:-}"
+[ "$sub" = hosts ] && sub="hosts-${2:-}"
+printf '%s\t%s\t%s\n' "$host" "$sub" "$*" >> "$dir/calls.log"
+
+default_call() {
+  case "$sub" in
+    hosts-list) cat "$dir/list.json" ;;
+    hosts-check) cat "$dir/check.json" ;;
+    new)
+      mkdir -p "$dir/sessions"
+      n=1
+      while ! mkdir "$dir/sessions/$(printf '%08d' "$n")" 2>/dev/null; do n=$((n + 1)); done
+      id=$(printf '%08d' "$n")
+      printf '%s' "$2" > "$dir/sessions/$id/label"
+      printf '{"session_id":"session:%s","initial_windows":[{"block_ids":["block:%s"]}]}\n' "$id" "$id"
+      ;;
+    wait) printf '{"exit_code":0}\n' ;;
+    capture) printf 'ok\n' ;;
+    kill)
+      for last in "$@"; do :; done
+      id="${last#session:}"
+      if [ -d "$dir/sessions/$id" ]; then
+        rm -r "${dir:?}/sessions/$id"
+      else
+        echo "Error: not a valid session ID" >&2
+        return 3
+      fi
+      ;;
+    ls)
+      printf '{"sessions":['
+      sep=""
+      for s in "$dir"/sessions/*/; do
+        [ -d "$s" ] || continue
+        id=$(basename "$s")
+        printf '%s{"session_id":"session:%s","label":"%s"}' "$sep" "$id" "$(cat "$s/label")"
+        sep=","
+      done
+      printf ']}\n'
+      ;;
+    *)
+      echo "scripted-rex: unsupported call: $*" >&2
+      return 2
+      ;;
+  esac
+}
+
+for hook in "$dir/$sub.$host.sh" "$dir/$sub.sh"; do
+  if [ -f "$hook" ]; then
+    # shellcheck source=/dev/null
+    . "$hook"
+    exit $?
+  fi
+done
+default_call "$@"

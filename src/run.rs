@@ -23,7 +23,7 @@ use crate::report::{
 use crate::result::{Counts, ErrorKind, HostResult, State};
 use crate::rex::{EXPECTED_API_REVISION, RexClient, whole_secs};
 use crate::safety;
-use crate::sanitize::{clean_line, display_label, valid_label};
+use crate::sanitize::{clean_line, display_label, truncate_chars, valid_label};
 use crate::store::Store;
 
 pub enum Fail {
@@ -78,6 +78,56 @@ fn out(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
+/// SIGINT, SIGTERM or SIGHUP before any session exists: there is nothing to clean up, but
+/// the exit code is still 130, and a `rex` call in flight is killed, not left behind in its
+/// own process group. `prompting` marks the blocking read of the confirmation answer.
+struct EarlySignals {
+    cancel: CancellationToken,
+    prompting: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+const INTERRUPTED_EARLY: &str = "fleet: interrupted; nothing ran\n";
+
+impl EarlySignals {
+    fn watch() -> Result<Self, Fail> {
+        use std::sync::atomic::Ordering;
+        let mut signals = Signals::install().map_err(|e| Fail::Internal(e.into()))?;
+        let cancel = CancellationToken::new();
+        let prompting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (token, flag) = (cancel.clone(), prompting.clone());
+        let task = tokio::spawn(async move {
+            signals.next().await;
+            token.cancel();
+            // The prompt blocks its thread on stdin and cannot see the token.
+            if flag.load(Ordering::SeqCst) {
+                err("\n");
+                err(INTERRUPTED_EARLY);
+                std::process::exit(130);
+            }
+        });
+        Ok(Self {
+            cancel,
+            prompting,
+            task,
+        })
+    }
+
+    /// `work`, unless a signal arrives first. Dropping `work` kills its `rex` child.
+    async fn or_interrupted<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            done = work => Some(done),
+        }
+    }
+}
+
+fn interrupted_early() -> Result<i32, Fail> {
+    err(INTERRUPTED_EARLY);
+    Ok(130)
+}
+
 pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let prepared = safety::prepare_command(&args.command).map_err(Fail::Usage)?;
     let secret_hits = safety::secret_hits(&prepared.argv);
@@ -92,8 +142,11 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| "rex".into());
     let rex = RexClient::new(bin.into(), args.call_timeout);
+    let early = EarlySignals::watch()?;
 
-    let info = rex.info().await;
+    let Some(info) = early.or_interrupted(rex.info()).await else {
+        return interrupted_early();
+    };
     if let Some(i) = &info
         && i.api_revision != EXPECTED_API_REVISION
     {
@@ -102,11 +155,18 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
             i.api_revision
         ));
     }
-    let rex_version = info
-        .as_ref()
-        .map(|i| format!("{} (api {})", i.version, i.api_revision));
+    let rex_version = info.as_ref().map(|i| {
+        format!(
+            "{} (api {})",
+            truncate_chars(&i.version, 64),
+            i.api_revision
+        )
+    });
 
-    let planned = plan_hosts(&rex, &args).await?;
+    let Some(planned) = early.or_interrupted(plan_hosts(&rex, &args)).await else {
+        return interrupted_early();
+    };
+    let planned = planned?;
     let view = PlanView {
         argv: &prepared.argv,
         wrapped: prepared.wrapped,
@@ -152,7 +212,17 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
                 "refusing to run without confirmation: stdin is not a terminal (pass --yes to confirm)".into(),
             ));
         }
-        if !safety::ask_yes_no("Run this command on the hosts above?") {
+        early
+            .prompting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if early.cancel.is_cancelled() {
+            return interrupted_early();
+        }
+        let yes = safety::ask_yes_no("Run this command on the hosts above?");
+        early
+            .prompting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if !yes {
             return Err(Fail::Usage("not confirmed; nothing ran".into()));
         }
     }
@@ -163,6 +233,8 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "unknown".into());
+    // Bounded like every other free text in a record, or `run_start` may not fit its line.
+    let user = truncate_chars(&clean_line(&user), 64);
     let label_is_unique = label_override.is_none();
     let session_label =
         label_override.unwrap_or_else(|| format!("fleet-{}", run_id[18..].to_lowercase()));
@@ -182,6 +254,11 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     raise_open_file_limit();
     let finished = CancellationToken::new();
     watch_signals(ctx.clone(), finished.clone())?;
+    // From here the watcher above owns the signals. One that came just before it is honoured.
+    early.task.abort();
+    if early.cancel.is_cancelled() {
+        return interrupted_early();
+    }
 
     let started = Instant::now();
     let recorder = Recorder {

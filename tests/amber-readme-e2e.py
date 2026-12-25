@@ -261,5 +261,12 @@ def main():
     print("PASS rex-fleet README Amber snippet E2E (verbatim snippet, real Rex + Amber install)", flush=True)
 
 
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    # Without these a SIGTERM skips `finally`: the Rex server and the scratch tree would stay.
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, interrupted)
     main()

@@ -333,4 +333,26 @@ mod tests {
         assert_eq!(tail_text(bytes, true), "éé");
         assert_eq!(tail_text(s.as_bytes(), false), "ééé");
     }
+
+    #[test]
+    fn append_starts_a_new_line_after_an_unterminated_fragment() {
+        let dir = scratch();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let ts = 1_795_499_300_000;
+        store.append(ts, &line(1)).unwrap();
+        let path = store.day_file(ts);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"kind":"run_sta"#).unwrap();
+        drop(file);
+        store.append(ts, &line(2)).unwrap();
+        store.append(ts, &line(3)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!(lines[1], r#"{"kind":"run_sta"#);
+        for (i, n) in [(0, 1), (2, 2), (3, 3)] {
+            let v: serde_json::Value = serde_json::from_str(lines[i]).unwrap();
+            assert_eq!(v["n"], n);
+        }
+    }
 }

@@ -140,6 +140,19 @@ pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
             .map(|s| s.len())
             .unwrap_or(usize::MAX)
     };
+    // When the host list alone is over the limit, no cut to `cmd` can make the record fit:
+    // trim the list first (every host has its own `host_event`) and keep the command.
+    let mut without_hosts = value.clone();
+    if let Some(hosts) = without_hosts.get_mut("hosts_selected") {
+        *hosts = serde_json::json!([]);
+    }
+    while size(value) > limit
+        && size(&without_hosts) <= limit
+        && let Some(Value::Array(hosts)) = value.get_mut("hosts_selected")
+        && hosts.pop().is_some()
+    {
+        value["hosts_selected_trunc"] = Value::Bool(true);
+    }
     let mut budget = CMD_BYTES;
     while size(value) > limit && budget > 64 {
         budget /= 2;
@@ -148,9 +161,11 @@ pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
                 .iter()
                 .filter_map(|a| a.as_str().map(String::from))
                 .collect();
-            let (cut, _) = truncate_cmd(&argv, budget);
+            let (cut, was_cut) = truncate_cmd(&argv, budget);
             value["cmd"] = serde_json::json!(cut);
-            value["cmd_trunc"] = Value::Bool(true);
+            if was_cut {
+                value["cmd_trunc"] = Value::Bool(true);
+            }
         }
         if let Some(Value::String(e)) = value.get("error").cloned() {
             value["error"] = Value::String(crate::sanitize::truncate_chars(&e, budget.min(300)));
@@ -256,5 +271,28 @@ mod tests {
         }
         assert_eq!(v["state"], "ok");
         assert!(v["output_ref"].is_null() && v["error"].is_null());
+    }
+
+    #[test]
+    fn a_long_host_list_is_trimmed_before_the_command() {
+        let cmd = vec!["bash".to_string(), "-c".to_string(), "step ".repeat(60)];
+        let hosts: Vec<String> = (0..500).map(|i| format!("host-number-{i}")).collect();
+        let mut v = run_start(cmd.clone(), hosts);
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert!(serde_json::to_string(&v).unwrap().len() <= 4095);
+        assert_eq!(v["cmd"], serde_json::json!(cmd));
+        assert_eq!(v["cmd_trunc"], false);
+        assert_eq!(v["hosts_selected_trunc"], true);
+        assert!(v["hosts_selected"].as_array().unwrap().len() > 100);
+    }
+
+    #[test]
+    fn cmd_trunc_is_set_only_when_the_command_was_cut() {
+        // Too big whatever happens to the host list, so the command loop runs too.
+        let mut v = run_start(vec!["uptime".into()], vec!["a".into()]);
+        v["user"] = Value::String("u".repeat(5000));
+        assert!(fit_to_limit(&mut v, 4095).is_err());
+        assert_eq!(v["cmd"], serde_json::json!(["uptime"]));
+        assert_eq!(v["cmd_trunc"], false);
     }
 }
