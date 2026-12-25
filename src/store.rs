@@ -7,7 +7,7 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -72,6 +72,11 @@ impl Store {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
+        // `mode` only applies when the file is created; an existing one may be looser.
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("making {} private", path.display()))?;
+        }
         let written = file.write(line.as_bytes())?;
         if written != line.len() {
             bail!(
@@ -111,12 +116,20 @@ impl Store {
     }
 }
 
+/// Creates `path` as 0700, or tightens it when it already exists with group or other
+/// bits (`mode` only applies on creation). Parents, including the state dir itself,
+/// may be the user's own directory and are left as found.
 fn mkdir_private(path: &Path) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)
-        .with_context(|| format!("creating {}", path.display()))
+        .with_context(|| format!("creating {}", path.display()))?;
+    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} private", path.display()))?;
+    }
+    Ok(())
 }
 
 pub fn tail_text(bytes: &[u8], truncated: bool) -> String {
@@ -137,7 +150,6 @@ pub const SCROLLBACK_WARN_LINES: u64 = 90_000;
 mod tests {
     use super::*;
     use crate::records::Common;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     fn scratch() -> tempfile::TempDir {
@@ -223,6 +235,42 @@ mod tests {
         assert_eq!(mode(store.root().join(&rel)), 0o600);
         assert_eq!(mode(store.root().join("runs")), 0o700);
         assert_eq!(mode(store.out_dir("RUN")), 0o700);
+    }
+
+    #[test]
+    fn a_loose_existing_state_dir_is_tightened_on_use() {
+        let t = scratch();
+        let root = t.path().join("state");
+        let ts = 1_795_499_300_000u64;
+        let chmod = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // As left by a restored backup or `cp -r`: everything world-readable.
+        for d in ["runs", "out/RUN"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for d in ["", "runs", "out", "out/RUN"] {
+            chmod(&root.join(d), 0o755);
+        }
+        let day = Store::open(root.clone()).unwrap().day_file(ts);
+        fs::write(&day, "{\"old\":true}\n").unwrap();
+        chmod(&day, 0o644);
+
+        let store = Store::open(root.clone()).unwrap();
+        assert_eq!(mode(&root.join("runs")), 0o700);
+        assert_eq!(mode(&root.join("out")), 0o700);
+        assert_eq!(
+            mode(&day),
+            0o644,
+            "the day file is tightened on write, not on open"
+        );
+        store.append(ts, &line(1)).unwrap();
+        assert_eq!(mode(&day), 0o600);
+        assert_eq!(fs::read_to_string(&day).unwrap().lines().count(), 2);
+        let rel = store.write_output("RUN", "alpha", "hello\n").unwrap();
+        assert_eq!(mode(&store.out_dir("RUN")), 0o700);
+        assert_eq!(mode(&root.join(rel)), 0o600);
+        // The state dir itself may be a directory the user chose; its mode is theirs.
+        assert_eq!(mode(&root), 0o755);
     }
 
     #[test]

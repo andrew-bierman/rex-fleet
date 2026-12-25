@@ -9,11 +9,13 @@ main() {
       cat <<'USAGE'
 Install or update fleet (rex-fleet): clone the source, check out a release, build and install it.
 Idempotent: re-running updates the checkout and rebuilds.
-  bash install.sh              # latest release tag (or the default branch if there are none)
+  bash install.sh              # latest vX.Y.Z release tag (or the default branch if there are none)
   REF=v0.1.0 bash install.sh   # a specific tag/branch/commit
   NO_BUILD=1 bash install.sh   # clone/update only; print the build commands
 Env: SRC_DIR (default ~/.local/share/rex-fleet-src), PREFIX (default ~/.local; fleet goes in $PREFIX/bin),
      REPO_URL (default the GitHub repo), REF, NO_BUILD.
+Exits non-zero when nothing was installed: no mise on PATH (without NO_BUILD), REF=vX.Y.Z (or the latest
+tag) whose Cargo.toml declares another version, or a build that leaves no executable $PREFIX/bin/fleet.
 USAGE
       return 0 ;;
   esac
@@ -21,7 +23,13 @@ USAGE
   local REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-fleet}"
   local SRC_DIR="${SRC_DIR:-$HOME/.local/share/rex-fleet-src}"
   local PREFIX="${PREFIX:-$HOME/.local}"
+  # The build runs from SRC_DIR, so a relative PREFIX must be anchored here first.
+  case "$PREFIX" in
+    /*) ;;
+    *) PREFIX="$PWD/$PREFIX" ;;
+  esac
   export PREFIX
+  local release_tag='^v[0-9]+[.][0-9]+[.][0-9]+$'
   local built=""
 
   command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
@@ -33,16 +41,21 @@ USAGE
       echo "error: $SRC_DIR has local changes; commit or discard them (or set SRC_DIR elsewhere)" >&2
       exit 1
     fi
-    git -C "$SRC_DIR" fetch -q --tags --prune origin
+    # Explicit forced refspecs: tags yanked upstream are pruned and moved tags follow,
+    # instead of lingering or aborting the fetch ("would clobber existing tag").
+    git -C "$SRC_DIR" fetch -q --prune --force origin \
+      '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
   else
     mkdir -p "$(dirname "$SRC_DIR")"
     git clone -q "$REPO_URL" "$SRC_DIR"
   fi
 
   if [ -z "${REF:-}" ]; then
-    REF="$(git -C "$SRC_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1)"
+    # Releases are exactly vX.Y.Z: pre-releases (v1.0.0-rc1) and other v* tags are not candidates.
+    REF="$(git -C "$SRC_DIR" tag --list 'v*' --sort=-v:refname |
+      awk -v re="$release_tag" '!found && $0 ~ re { print; found = 1 }')"
     # The published v0.2.0 points to Cargo 0.1.0. Use the CI-verified
-    # replacement only for that exact tag, preserving explicit rollback.
+    # replacement commit for that exact tag; the version check below refuses the tag itself.
     if [ "$REF" = v0.2.0 ] &&
        [ "$(git -C "$SRC_DIR" rev-parse 'refs/tags/v0.2.0^{commit}')" = 601de099e900436a91db9a06432322e11eb98980 ]; then
       REF=1cb9f034ee204d499aae65b4e118511ced6c3065
@@ -58,6 +71,19 @@ USAGE
     TARGET="origin/$REF"
   fi
   git -C "$SRC_DIR" -c advice.detachedHead=false checkout -q "$TARGET"
+  # A release tag must point at the version it names, or `fleet --version` would disagree with it.
+  if [ "$TARGET" = "$REF" ] && [[ "$REF" =~ $release_tag ]] &&
+     git -C "$SRC_DIR" rev-parse -q --verify "refs/tags/$REF" >/dev/null; then
+    local declared=""
+    if [ -f "$SRC_DIR/Cargo.toml" ]; then
+      declared="$(awk -F'"' '/^\[/ { package = ($0 ~ /^\[package\]/) }
+        package && /^version[[:space:]]*=/ { print $2; exit }' "$SRC_DIR/Cargo.toml")"
+    fi
+    if [ "v$declared" != "$REF" ]; then
+      echo "error: tag $REF declares Cargo version ${declared:-<missing>}; refusing to install a mislabelled release (set REF= to a commit to override)" >&2
+      exit 1
+    fi
+  fi
   echo "==> rex-fleet $REF ($(git -C "$SRC_DIR" rev-parse --short HEAD)) in $SRC_DIR"
 
   if [ -z "${NO_BUILD:-}" ] && command -v mise >/dev/null; then
@@ -68,7 +94,10 @@ USAGE
   else
     echo "==> Next, to build and install fleet into $PREFIX/bin:"
     echo "    cd $SRC_DIR && mise trust && mise install && PREFIX=$PREFIX mise run install"
-    [ -n "${NO_BUILD:-}" ] || echo "    (mise is not on PATH; install it from https://mise.jdx.dev)"
+    if [ -z "${NO_BUILD:-}" ]; then
+      echo "error: mise is not on PATH, so nothing was built; install it from https://mise.jdx.dev and re-run" >&2
+      exit 1
+    fi
   fi
 
   case ":$PATH:" in
@@ -76,8 +105,10 @@ USAGE
     *) echo "warning: $PREFIX/bin is not on your PATH" >&2 ;;
   esac
 
-  if [ -n "$built" ] && [ -x "$PREFIX/bin/fleet" ]; then
-    "$PREFIX/bin/fleet" --help >/dev/null && echo "==> fleet --help ok ($PREFIX/bin/fleet)"
+  if [ -n "$built" ]; then
+    [ -x "$PREFIX/bin/fleet" ] || { echo "error: the build did not install an executable $PREFIX/bin/fleet" >&2; exit 1; }
+    "$PREFIX/bin/fleet" --help >/dev/null || { echo "error: $PREFIX/bin/fleet --help failed" >&2; exit 1; }
+    echo "==> fleet --help ok ($PREFIX/bin/fleet)"
   fi
 }
 

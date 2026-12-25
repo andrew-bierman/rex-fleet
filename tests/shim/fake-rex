@@ -82,6 +82,17 @@ if [ -n "$host" ]; then
     echo "shim: ls failed" >&2
     exit 1
   fi
+  if [ "$sub" = wait ] && [ -n "${FLEET_SHIM_WAIT_FAIL:-}" ]; then
+    # The connection drops while waiting; the command is still running on the server.
+    echo "shim: connection reset by peer" >&2
+    exit 1
+  fi
+  if [ "$sub" = kill ] && [ -n "${FLEET_SHIM_KILL_FAIL_ONCE:-}" ] \
+    && mkdir "$FLEET_SHIM_ROOT/kill-failed-once" 2>/dev/null; then
+    # The first kill of the run fails without reaching the server; later ones go through.
+    echo "shim: kill failed" >&2
+    exit 1
+  fi
   if [ "$sub" = kill ]; then
     "$real" -S "$sock" --autostart=false "${pre[@]}" "$@"
     rc=$?
@@ -93,6 +104,10 @@ fi
 
 log "" "$sub" "$*"
 if [ "$sub" = whoami ]; then
+  if [ -n "${FLEET_SHIM_WHOAMI_API_REVISION:-}" ]; then
+    printf '{"rex_version":"shim","api_revision":%s}\n' "$FLEET_SHIM_WHOAMI_API_REVISION"
+    exit 0
+  fi
   sock=$(awk 'NR == 1 { print $2 }' "$FLEET_SHIM_MAP" 2>/dev/null)
   if fixture_socket "$sock" && [ -S "${sock#unix://}" ]; then
     exec "$real" -S "$sock" --autostart=false "${pre[@]}" "$@"

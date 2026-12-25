@@ -1,0 +1,9 @@
+{
+  "_note": "INVENTED rows: only the first has a label. The other two (a flat row with only an id, a wrapped registry row with only endpoints) must stay in the list as label-less entries, so the run reports them as skipped instead of dropping them.",
+  "hosts": [
+    {"label": "alpha"},
+    {"id": "host:2"},
+    {"host": {"endpoints": ["x"]}}
+  ],
+  "warnings": []
+}

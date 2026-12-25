@@ -33,7 +33,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         id: unit
-        run: cargo test --locked --lib --bins --test cli --test docs
+        run: cargo test --locked --lib --bins --test cli --test docs --test safety
       - name: Installer test
         run: |
           bash tests/install.sh

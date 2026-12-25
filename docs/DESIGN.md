@@ -1,6 +1,6 @@
 # rex-fleet design
 
-Evidence labels used below. OBSERVED: seen on a local machine with no remote hosts, against rex 0.1.0-preview.22 (API revision 19). DOCS: read in the public Rex docs (<https://www.superlogical.com/rex/docs/>); "docs l.N" is a line number in the page's plain-text export (`llms-full.txt`) as fetched in November 2026. UNTESTED: no Rex server has shown it. Every Rex command or API method named in backticks on this page carries its docs line on the same line. Line numbers move when the docs change, and they cannot be checked without a saved copy of that export; see [Rex docs used](#rex-docs-used).
+Evidence labels used below. OBSERVED: seen on a local machine with no remote hosts, against rex 0.1.0-preview.22 (API revision 19); the end-to-end tests now run against rex 1.0.1 (API revision 31), the revision this build expects. DOCS: read in the public Rex docs (<https://www.superlogical.com/rex/docs/>); "docs l.N" is a line number in the page's plain-text export (`llms-full.txt`) as fetched in November 2026. UNTESTED: no Rex server has shown it. Every Rex command or API method named in backticks on this page carries its docs line on the same line. Line numbers move when the docs change, and they cannot be checked without a saved copy of that export; see [Rex docs used](#rex-docs-used).
 
 The user-facing guide is the [README](../README.md). A write-up of the first review round is kept in [history/](history/) for reference; it is not current docs.
 
@@ -24,7 +24,7 @@ fleet run [flags] -- COMMAND
       new --json --keep-open -- ARGV     register the session id immediately
       wait -s S B --for T --json         classify by stdout JSON
       capture -s S -b B --trim --unwrap  cap to the tail, write the output file
-      kill S                             unless --keep-panes (always on timeout)
+      kill S                             unless --keep-panes (always if unfinished)
       host_event record
   SIGINT/SIGTERM/SIGHUP anywhere -> stop spawning, abort waits, kill what is registered
   run_finish record, summary table, exit code
@@ -39,7 +39,7 @@ Rex commands and where the docs describe them:
 - `rex -S HOST capture -s S -b B --trim --unwrap` (docs l.6070): text format strips ANSI (OBSERVED); `--unwrap` joins wrapped rows (OBSERVED, a 300-character line came back as 80,80,80,60 without it).
 - `rex -S HOST ls --json` (docs l.5895): read-only. OBSERVED `{"sessions":[{"session_id","label"}]}`. Used only to find sessions a failed `new` may have left behind.
 - `rex -S HOST kill S` (docs l.6096): no options; a nonexistent id exits 3 "not a valid session ID" (OBSERVED), which fleet treats as already gone.
-- `rex whoami --json` (docs l.7351): `rex_version` and `api_revision`, printed in the plan and recorded in `run_start`. A revision other than 19 prints a warning, never a refusal.
+- `rex whoami --json` (docs l.7351): `rex_version` and `api_revision`, printed in the plan and recorded in `run_start`. A revision other than 31 prints a warning, never a refusal.
 - Global options `-S`, `--timeout`, `--autostart` (docs l.7587): every call carries `--timeout` and `--autostart=false`, so a dead host fails fast and fleet can never start a server on a host.
 
 ## Decisions
@@ -54,7 +54,7 @@ Rex commands and where the docs describe them:
 | One reachability check, fail closed | `rex hosts check` is concurrent and bounded (docs l.7333). A one-host trial returned a labeled row with `status: "reachable"`. Unreadable output still marks every host unreachable. |
 | Dry run writes nothing | A dry run is not a run; no phantom records in the ledger. |
 | Output is capped by fleet, after capture, keeping the tail | Capture has no size flag, a 5,000,001-byte line came back whole, and scrollback silently drops the oldest lines (95,714 of 200,000 kept; docs say about 64 MiB or 100k lines). |
-| A timed-out command is always killed, even with `--keep-panes` | Its command is still running; leaving it leaks a session against the server cap. Ctrl-C likewise kills everything still running. |
+| A command with no exit code (timed out, or its wait failed) is always killed, even with `--keep-panes` | Its command may still be running; leaving it leaks a session against the server cap. Ctrl-C likewise kills everything still running. |
 | fleet writes its own directory, not the ledger's | The ledger schema is not final; the ledger imports through the mapping below. |
 
 ### Classification
@@ -99,9 +99,9 @@ Mapping to a [rex-ledger](https://github.com/andrew-bierman/rex-ledger) `command
 ### Safety
 
 - Empty or whitespace-only command: refuse (64). No terminal and no `--yes`: refuse (64). The confirm screen prints the exact argv and the host list.
-- No secrets on argv. A heuristic (`KEY=value`, secret-looking flags, bearer tokens, long token-like strings) warns in `--dry` and refuses a real run unless `--allow-secret-args` is given, in which case flagged arguments are `<redacted>` in `run_start.cmd`; it is a heuristic, not a guarantee. No stdin and no environment forwarding exist in v0 to carry secrets another way.
+- No secrets on argv. A heuristic (`KEY=value` with a literal value, secret-looking flags such as `--db-password`, bearer tokens, JWTs and well-known token prefixes, a password in a URL, long token-like arguments; a flag followed by a value is also caught as words of a script string) warns in `--dry` and refuses a real run unless `--allow-secret-args` is given, in which case flagged arguments are `<redacted>` in `run_start.cmd`; it is a heuristic, not a guarantee. No stdin and no environment forwarding exist in v0 to carry secrets another way.
 - Host labels must match `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` before they are placed after `-S` or used as a filename (the same idea as `core.ValidHandoffHost` in the abacus project, which is Go and was not copied). Others are `skipped` with a sanitised stand-in label that carries the host's position (`bad_label_rm (invalid label #2)`), so it can never collide with a real host. A label repeating an earlier one ignoring case is `skipped` (`duplicate_label`). Results are kept by position, not by label. A skipped host makes the exit code 2.
-- All text echoed to the terminal passes `sanitize`: escape sequences (CSI, OSC, DCS and friends) are stripped, remaining control characters and bidirectional overrides become `\xNN` or `\u{NNNN}`. Stored output files hold the captured text as data.
+- All text echoed to the terminal passes `sanitize`: escape sequences (CSI, OSC, DCS and friends) are stripped (an unterminated one takes at most the rest of its line), remaining control characters become `\xNN`, and bidirectional, zero-width, tag and line-separator characters become `\u{NNNN}`. Stored output files hold the captured text as data.
 - rex runs with a scrubbed environment: `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, the XDG variables and `REX_CONFIG`, `REX_HOME`, `REX_RUNTIME_DIR`. `REX_BLOCK`, `REX_SESSION`, `REX_CLIENT` and `REX_SERVER` are dropped so a call is never tied to the Rex session fleet happens to run in.
 
 ## Testing
@@ -129,7 +129,7 @@ Researched from public projects and the author's other Rex repos. Adopted means 
 | **abacus read-only rex adapter** (`internal/rex/argv.go` in the abacus project) | Safety conventions: argv-only construction, `--autostart=false`, validated host labels, a read-only posture where possible. | Code reuse: it is Go. |
 | **rex-ledger data format** | Version field, `kind`, ignore-unknown, per-day files, one atomic append per line, small lines. | Writing into the ledger's directory (its schema is not final). |
 
-Crates (all maintained, none hand-rolled in their place): `clap` (arguments and help; usage errors remapped to exit 64), `tokio` and `tokio-util` (processes, timeouts, signals, `CancellationToken`), `serde` and `serde_json` (JSON in and out), `anyhow` (errors), `comfy-table` (summary table), `directories` (XDG state path), `globset` (host globs, case-insensitive), `humantime` and `bytesize` (durations and sizes), `regex` (secrets heuristic), `shlex` (quoting the command for display), `ulid` (time-sortable run ids), `chrono` (local-date file rotation), `gethostname`. Dev: `tempfile`, `libc` (sending signals to the child in tests).
+Crates (all maintained, none hand-rolled in their place): `clap` (arguments and help; usage errors remapped to exit 64), `tokio` and `tokio-util` (processes, timeouts, signals, `CancellationToken`), `serde` and `serde_json` (JSON in and out), `anyhow` (errors), `comfy-table` (summary table), `directories` (XDG state path), `globset` (host globs, case-insensitive), `humantime` and `bytesize` (durations and sizes), `regex` (secrets heuristic), `shlex` (quoting the command for display, splitting a script for the secrets heuristic), `ulid` (time-sortable run ids), `chrono` (local-date file rotation), `gethostname`. Dev: `tempfile`, `libc` (sending signals to the child in tests).
 
 ## Open questions
 

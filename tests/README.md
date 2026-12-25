@@ -1,12 +1,13 @@
 # Tests
 
-- `mise run test`: unit tests in `src/`, `tests/cli.rs` (help and argument handling, no Rex needed) and `tests/docs.rs` (README and DESIGN lint).
+- `mise run test`: unit tests in `src/`, `tests/cli.rs` (help and argument handling, no Rex needed), `tests/safety.rs` (the secrets refusal, no Rex needed) and `tests/docs.rs` (README and DESIGN lint).
 - `mise run test:e2e`: `tests/e2e.rs`, the real `fleet` binary against the real `rex` CLI. Skips with a message when `rex` is not on `PATH`.
 
 ## How the end-to-end tests stay safe
 
 - Each test creates a private directory under `/tmp` by default. Set
   `REX_FLEET_TEST_TMPDIR` to an existing short SSD path such as `$HOME/.cache/rxf`.
+  `mise run test:e2e` defaults it to `$HOME/.cache/rex-e2e`; `scripts/e2e` sets it to `$TMPDIR` (same default).
   Use an absolute UTF-8 path without whitespace. The harness checks the full
   socket path against the platform limit.
 - Each server uses an explicit Unix socket, a fresh home, empty Rex config,

@@ -50,15 +50,15 @@ One command: `fleet run [FLAGS] -- COMMAND`. Several arguments after `--` run ex
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A selector that matches nothing is an error before anything runs. |
-| `--timeout DURATION` | `60s` | How long to wait for the command on each host. On expiry the host is `timeout` and its session is killed. |
+| `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A comma inside braces separates glob alternates (`web-{1,2}`). A selector that matches nothing is an error before anything runs. |
+| `--timeout DURATION` | `60s` | How long to wait for the command on each host. On expiry the host is `timeout` and its session is killed. Durations are more than zero and at most 7 days. |
 | `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). |
 | `--call-timeout DURATION` | `10s` | Limit for each short rex call (`new`, `capture`, `kill`). |
 | `--parallel N` | `8` | Hosts running at once (1 to 256). |
 | `--max-output SIZE` | `1MiB` | Most output kept per host. The tail is kept and the record says `truncated`. |
 | `--tail LINES` | `10` | Lines of each host's output printed after the table (`0` for none). The full captured output is in the state directory. |
 | `--dry` | off | Print the plan and stop. Starts no session and writes no record. |
-| `--keep-panes` | off | Leave finished hosts' sessions open and list them. A timed-out command is still killed, and Ctrl-C always kills what is still running. |
+| `--keep-panes` | off | Leave finished hosts' sessions open and list them. A command that has not finished (timed out, or its wait failed) is still killed, and Ctrl-C always kills what is still running. |
 | `-y`, `--yes` | off | Skip the confirmation. Required when stdin is not a terminal. |
 | `--allow-secret-args` | off | Run a command that looks like it carries a secret. Without it such a command is refused (exit 64). Flagged arguments are redacted in the records either way. |
 
@@ -95,4 +95,4 @@ There is no config file. Environment variables:
 | `REX_FLEET_DIR` | `~/.local/state/rex-fleet/` | State directory for run records and captured output. |
 | `FLEET_SESSION_LABEL` | `fleet-<random>` | Label given to the sessions fleet creates. |
 
-Each real run appends JSON lines to `$REX_FLEET_DIR/runs/YYYY-MM-DD.jsonl` and saves each host's output under `$REX_FLEET_DIR/out/<run_id>/`. Directories are mode 0700 and files 0600. A dry run writes nothing. Fields and the mapping to [rex-ledger](https://github.com/andrew-bierman/rex-ledger) records are in [DESIGN.md](DESIGN.md#records).
+Each real run appends JSON lines to `$REX_FLEET_DIR/runs/YYYY-MM-DD.jsonl` and saves each host's output under `$REX_FLEET_DIR/out/<run_id>/`. Directories are mode 0700 and files 0600; `runs/`, `out/` and a day file left looser by a restore or copy are tightened the next time they are used. The mode of the state directory itself is left as found. A dry run writes nothing. Fields and the mapping to [rex-ledger](https://github.com/andrew-bierman/rex-ledger) records are in [DESIGN.md](DESIGN.md#records).

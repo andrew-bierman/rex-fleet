@@ -6,6 +6,7 @@
 //! Global options `-S`, `--timeout`, `--autostart`: l.7587.
 
 use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use tokio::process::Command;
 use crate::sanitize::valid_label;
 
 /// The API revision this tool was written against (`rex whoami`, l.7351).
-pub const EXPECTED_API_REVISION: u32 = 19;
+pub const EXPECTED_API_REVISION: u32 = 31;
 
 /// What one `rex` call produced. Output beyond the cap keeps its tail.
 #[derive(Debug, Default)]
@@ -180,6 +181,8 @@ impl RexClient {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // Its own process group, so the terminal's Ctrl-C does not take it down too.
+            .process_group(0)
             .spawn();
     }
 

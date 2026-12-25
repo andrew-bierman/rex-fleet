@@ -1,4 +1,5 @@
-//! Behaviour that needs no Rex server: help text and argument handling.
+//! Behaviour that needs no Rex server: help text, argument handling, and planning
+//! against a stub `rex` that only answers the host list and the reachability check.
 
 use std::process::{Command, Stdio};
 
@@ -84,4 +85,178 @@ fn a_missing_rex_binary_is_an_internal_error_not_a_hang() {
     let (code, _, err) = fleet(&["run", "--dry", "--", "uptime"]);
     assert_eq!(code, 70, "{err}");
     assert!(err.contains("internal error"), "{err}");
+}
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+/// A scratch directory under Cargo's target dir (never the OS temp dir).
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = scratch_dir(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Runs fleet against `tests/fixtures/stub-rex`, which answers only `hosts list` and
+/// `hosts check` (from the given JSON) and fails every other call.
+fn fleet_with_hosts(name: &str, list: &str, check: &str, args: &[&str]) -> (i32, String, String) {
+    let dir = scratch(name);
+    std::fs::write(dir.join("list.json"), list).unwrap();
+    std::fs::write(dir.join("check.json"), check).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .args(args)
+        .stdin(Stdio::null())
+        .env("FLEET_REX_BIN", format!("{FIXTURES}/stub-rex"))
+        .env("FLEET_SHIM_HOSTS_LIST", dir.join("list.json"))
+        .env("FLEET_SHIM_HOSTS_CHECK", dir.join("check.json"))
+        .env("REX_FLEET_DIR", dir.join("state"))
+        .output()
+        .unwrap();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+const WEB_AND_DB: &str = r#"{"hosts":[{"label":"web-1"},{"label":"web-2"},{"label":"db-1"}]}"#;
+const WEB_AND_DB_UP: &str = r#"{"hosts":[
+    {"label":"web-1","status":"reachable"},
+    {"label":"web-2","status":"reachable"},
+    {"label":"db-1","status":"reachable"}]}"#;
+
+#[test]
+fn a_brace_glob_selects_its_alternates() {
+    let (code, out, err) = fleet_with_hosts(
+        "brace",
+        WEB_AND_DB,
+        WEB_AND_DB_UP,
+        &["run", "--dry", "--hosts", "web-{1,2}", "--", "uptime"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("hosts (2 selected, 2 will run)"), "{out}");
+    assert!(out.contains("web-1") && out.contains("web-2"), "{out}");
+    assert!(!out.contains("db-1"), "{out}");
+
+    let (code, _, err) = fleet_with_hosts(
+        "brace-unclosed",
+        WEB_AND_DB,
+        WEB_AND_DB_UP,
+        &["run", "--dry", "--hosts", "web-{1,2", "--", "uptime"],
+    );
+    assert_eq!(code, 64, "{err}");
+    assert!(err.contains("bad host selector"), "{err}");
+}
+
+#[test]
+fn listed_hosts_without_a_label_are_reported_as_skipped_not_dropped() {
+    let list = include_str!("fixtures/hosts_list_label_less_rows.json");
+    let up = r#"{"hosts":[{"label":"alpha","status":"reachable"}]}"#;
+    let (code, out, err) = fleet_with_hosts(
+        "label-less-dry",
+        list,
+        up,
+        &["run", "--dry", "--", "uptime"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("hosts (3 selected, 1 will run)"), "{out}");
+    assert!(
+        out.contains("(invalid label #2)") && out.contains("(invalid label #3)"),
+        "{out}"
+    );
+    assert!(out.contains("no usable label"), "{out}");
+
+    // A real run with alpha down starts no session, yet all three hosts are in the
+    // summary, the records and the exit code.
+    let down = r#"{"hosts":[{"label":"alpha","status":"down"}]}"#;
+    let (code, out, err) = fleet_with_hosts(
+        "label-less-run",
+        list,
+        down,
+        &["run", "--yes", "--", "uptime"],
+    );
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        out.contains("alpha") && out.contains("(invalid label #2)"),
+        "{out}"
+    );
+    let runs = scratch_dir("label-less-run").join("state/runs");
+    let records: String = std::fs::read_dir(runs)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(records.matches("\"invalid_label\"").count(), 2, "{records}");
+}
+
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{name}"))
+}
+
+#[test]
+fn a_host_list_without_a_hosts_array_is_an_internal_error() {
+    for (i, list) in ["{}", r#"{"error":"registry locked"}"#]
+        .into_iter()
+        .enumerate()
+    {
+        let (code, out, err) = fleet_with_hosts(
+            &format!("no-hosts-key-{i}"),
+            list,
+            "{}",
+            &["run", "--dry", "--", "uptime"],
+        );
+        assert_eq!(code, 70, "{list}: {out}{err}");
+        assert!(err.contains("not understood"), "{err}");
+    }
+    for (i, list) in [r#"{"hosts":null}"#, r#"{"hosts":[]}"#]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("empty-hosts-{i}");
+        let (code, out, err) =
+            fleet_with_hosts(&name, list, "{}", &["run", "--dry", "--", "uptime"]);
+        assert_eq!(code, 0, "{list}: {out}{err}");
+        assert!(out.contains("Rex lists no hosts"), "{out}");
+        let (code, _, err) = fleet_with_hosts(&name, list, "{}", &["run", "--yes", "--", "uptime"]);
+        assert_eq!(code, 64, "{list}: {err}");
+    }
+}
+
+#[test]
+fn conflicting_reachability_evidence_never_runs() {
+    let list = r#"{"hosts":[{"label":"alpha"},{"label":"bravo"}]}"#;
+    let (code, out, err) = fleet_with_hosts(
+        "conflicting-rows",
+        list,
+        include_str!("fixtures/hosts_check_conflicting_rows.json"),
+        &["run", "--dry", "--", "uptime"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("hosts (2 selected, 1 will run)"), "{out}");
+    assert!(
+        out.contains("conflicting rows from rex hosts check"),
+        "{out}"
+    );
+
+    let (code, out, err) = fleet_with_hosts(
+        "conflicting-bool",
+        list,
+        r#"[{"label":"alpha","status":"reachable","reachable":false},
+            {"label":"bravo","status":"reachable","reachable":false}]"#,
+        &["run", "--yes", "--", "uptime"],
+    );
+    // Had either host been treated as reachable, the stub's refusal of `rex new`
+    // would have made this a failed host (exit 1) rather than two unreachable ones.
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(out.contains("failed 0  unreachable 2"), "{out}");
+    assert!(!err.contains("stub-rex: unsupported call"), "{err}");
+}
+
+#[test]
+fn an_absurd_duration_is_a_usage_error_not_a_panic() {
+    for flag in ["--timeout", "--check-timeout", "--call-timeout"] {
+        let (code, _, err) = fleet(&["run", flag, "18446744073709551615s", "--dry", "--", "x"]);
+        assert_eq!(code, 64, "{flag}: {err}");
+        assert!(err.contains("must be at most 7 days"), "{flag}: {err}");
+        assert!(!err.contains("panicked"), "{flag}: {err}");
+    }
 }

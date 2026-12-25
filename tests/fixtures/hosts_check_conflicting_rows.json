@@ -1,0 +1,9 @@
+{
+  "_note": "INVENTED shape: two rows name the same host (ignoring case, under different identity keys) and disagree. The host must be treated as unreachable; bravo's identical duplicate rows are fine.",
+  "hosts": [
+    {"label": "alpha", "status": "down"},
+    {"host": "ALPHA", "status": "reachable"},
+    {"label": "bravo", "status": "reachable"},
+    {"label": "bravo", "status": "reachable"}
+  ]
+}

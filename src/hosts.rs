@@ -6,43 +6,57 @@
 
 use anyhow::{Result, bail};
 use globset::GlobBuilder;
-use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEntry {
-    #[serde(default)]
+    /// Empty when Rex's row had no usable label; the run path reports such a row as skipped.
     pub label: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct HostsList {
-    #[serde(default)]
-    hosts: Option<Vec<HostRow>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HostRow {
-    #[serde(flatten)]
-    flat: HostEntry,
-    host: Option<HostEntry>,
-}
-
+/// Every row of `hosts` is kept, so a host Rex lists can never vanish from the plan.
 pub fn parse_hosts_list(json: &str) -> Result<Vec<HostEntry>> {
-    let parsed: HostsList = serde_json::from_str(json.trim())
+    let v: Value = serde_json::from_str(json.trim())
         .map_err(|e| anyhow::anyhow!("rex hosts list --json was not understood: {e}"))?;
-    Ok(parsed
-        .hosts
-        .unwrap_or_default()
-        .into_iter()
-        .map(|h| h.host.unwrap_or(h.flat))
-        .filter(|h| !h.label.is_empty())
+    let rows = match v.get("hosts") {
+        Some(Value::Array(a)) => a,
+        Some(Value::Null) => return Ok(Vec::new()),
+        _ => bail!("rex hosts list --json was not understood: it has no hosts array"),
+    };
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let wrapped = row.get("host").filter(|h| h.is_object());
+            let label = wrapped
+                .and_then(|h| h.get("label")?.as_str())
+                .or_else(|| row.get("label")?.as_str())
+                .unwrap_or("");
+            HostEntry {
+                label: label.to_string(),
+            }
+        })
         .collect())
 }
 
+/// Splits on commas, except inside `{...}`, where a comma separates glob alternates.
 pub fn split_selectors(raw: &str) -> Result<Vec<String>> {
-    let sels: Vec<String> = raw
-        .split(',')
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in raw.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&raw[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    let sels: Vec<String> = parts
+        .into_iter()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
@@ -99,7 +113,8 @@ pub enum Reach {
 }
 
 /// Rex's STATUS values (docs l.7333): `reachable`, `not reachable from here`, `down`.
-/// Only an exact `reachable` counts; every other or unknown status is unreachable.
+/// Only an exact `reachable` counts; every other or unknown status is unreachable,
+/// and so is a `reachable` status contradicted by `"reachable": false`.
 pub fn parse_hosts_check(json: &str) -> Result<Vec<(String, Reach)>> {
     let v: Value = serde_json::from_str(json.trim())
         .map_err(|e| anyhow::anyhow!("rex hosts check --json was not understood: {e}"))?;
@@ -128,15 +143,20 @@ pub fn parse_hosts_check(json: &str) -> Result<Vec<(String, Reach)>> {
 fn reach_of(row: &Value) -> Reach {
     let detail = first_str(row, &["detail", "error", "message"]).unwrap_or("");
     let status = first_str(row, &["status", "state"]);
-    let reachable = match (status, row.get("reachable").and_then(Value::as_bool)) {
-        (Some(s), _) => s.trim().eq_ignore_ascii_case("reachable"),
-        (None, Some(b)) => b,
-        (None, None) => false,
+    let flag = row.get("reachable").and_then(Value::as_bool);
+    let says_reachable = status.is_some_and(|s| s.trim().eq_ignore_ascii_case("reachable"));
+    let reachable = match status {
+        Some(_) => says_reachable && flag != Some(false),
+        None => flag == Some(true),
     };
     if reachable {
         return Reach::Reachable;
     }
-    let status = status.unwrap_or("unknown status");
+    let status = if says_reachable {
+        "conflicting status (reachable, but reachable=false)"
+    } else {
+        status.unwrap_or("unknown status")
+    };
     Reach::Unreachable(if detail.is_empty() {
         status.to_string()
     } else {
@@ -189,6 +209,39 @@ mod tests {
     }
 
     #[test]
+    fn list_keeps_rows_without_a_label_as_label_less_entries() {
+        let json = include_str!("../tests/fixtures/hosts_list_label_less_rows.json");
+        assert_eq!(parse_hosts_list(json).unwrap(), entries(&["alpha", "", ""]));
+    }
+
+    #[test]
+    fn list_without_a_hosts_array_is_an_error() {
+        for bad in [
+            "{}",
+            r#"{"error":"registry locked"}"#,
+            r#"{"hosts":5}"#,
+            r#"{"hosts":{"label":"alpha"}}"#,
+            "[]",
+            "42",
+            "null",
+        ] {
+            let err = parse_hosts_list(bad).unwrap_err().to_string();
+            assert!(err.contains("not understood"), "{bad:?}: {err}");
+        }
+        assert!(parse_hosts_list(r#"{"hosts":null}"#).unwrap().is_empty());
+        assert!(parse_hosts_list(r#"{"hosts":[]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_survives_odd_rows() {
+        let json = include_str!("../tests/fixtures/hosts_list_odd_rows.json");
+        assert_eq!(
+            parse_hosts_list(json).unwrap(),
+            entries(&["alpha", "", "bravo", "", "", "charlie"])
+        );
+    }
+
+    #[test]
     fn selection_by_label_glob_and_case() {
         let all = entries(&["alpha", "bravo", "web-1", "web-2", "db-1"]);
         let pick = |s: &str| {
@@ -203,6 +256,24 @@ mod tests {
         assert_eq!(pick("*-1"), ["web-1", "db-1"]);
         assert_eq!(pick("web-1,web-*"), ["web-1", "web-2"]);
         assert_eq!(pick("*").len(), 5);
+        assert_eq!(pick("web-{1,2}"), ["web-1", "web-2"]);
+        assert_eq!(pick("{alpha,db-*}, web-2"), ["alpha", "web-2", "db-1"]);
+    }
+
+    #[test]
+    fn selectors_split_on_commas_outside_braces_only() {
+        let split = |s: &str| split_selectors(s).unwrap();
+        assert_eq!(split("a, b,,c"), ["a", "b", "c"]);
+        assert_eq!(split("web-{1,2}"), ["web-{1,2}"]);
+        assert_eq!(
+            split("web-{1,2},db-{a,{b,c}} , x"),
+            ["web-{1,2}", "db-{a,{b,c}}", "x"]
+        );
+        // A stray closing brace does not swallow later commas.
+        assert_eq!(split("a},b"), ["a}", "b"]);
+        // An unclosed brace stays one selector, which the glob parser then rejects.
+        assert_eq!(split("web-{1,2"), ["web-{1,2"]);
+        assert!(select(&entries(&["web-1"]), &split("web-{1,2")).is_err());
     }
 
     #[test]
@@ -243,6 +314,31 @@ mod tests {
                 .unwrap();
         assert_eq!(rows[0], ("a".into(), Reach::Reachable));
         assert!(matches!(rows[1].1, Reach::Unreachable(_)));
+    }
+
+    #[test]
+    fn a_reachable_status_contradicted_by_the_bool_is_unreachable() {
+        let rows = pairs(
+            r#"[
+                {"label":"a","status":"reachable","reachable":false},
+                {"label":"b","status":"reachable","reachable":true},
+                {"label":"c","status":"down","reachable":true},
+                {"label":"d","status":"reachable","reachable":false,"detail":"stale"},
+                {"label":"e","status":"reachable","reachable":"false"}
+            ]"#,
+        );
+        assert_eq!(
+            rows[0].1,
+            Reach::Unreachable("conflicting status (reachable, but reachable=false)".into())
+        );
+        assert_eq!(rows[1].1, Reach::Reachable);
+        assert_eq!(rows[2].1, Reach::Unreachable("down".into()));
+        assert_eq!(
+            rows[3].1,
+            Reach::Unreachable("conflicting status (reachable, but reachable=false): stale".into())
+        );
+        // Only a JSON boolean is evidence; a string is ignored as before.
+        assert_eq!(rows[4].1, Reach::Reachable);
     }
 
     #[test]

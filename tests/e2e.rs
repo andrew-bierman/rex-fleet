@@ -1152,6 +1152,83 @@ fn duplicate_session_labels_never_confuse_targeting() {
     );
 }
 
+#[test]
+fn keep_panes_still_kills_a_command_whose_wait_failed() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--keep-panes", "--", "sleep", "300"]);
+    cmd.env("FLEET_SHIM_WAIT_FAIL", "1");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{stdout}");
+    let e = lab.event("alpha");
+    assert_eq!(
+        (e["state"].as_str(), e["error_kind"].as_str()),
+        (Some("failed"), Some("transport")),
+        "{e}"
+    );
+    assert_eq!(e["killed"], true, "{e}");
+    assert!(
+        lab.servers[0].wait_sessions(0, Duration::from_secs(5)),
+        "the still-running command was kept: {:?}",
+        lab.servers[0].sessions()
+    );
+    assert!(!stdout.contains("left running"), "{stdout}");
+}
+
+#[test]
+fn a_kill_that_fails_once_is_retried_and_reported_as_killed() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "echo", "hi"]);
+    cmd.env("FLEET_SHIM_KILL_FAIL_ONCE", "1");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{stdout}");
+    assert_eq!(
+        lab.calls_to("alpha")
+            .iter()
+            .filter(|s| *s == "kill")
+            .count(),
+        2,
+        "one failed kill, one retry: {:?}",
+        lab.calls()
+    );
+    let e = lab.event("alpha");
+    assert_eq!(e["state"], "ok");
+    assert_eq!(e["killed"], true, "{e}");
+    assert!(e["kill_error"].is_null(), "{e}");
+    assert!(
+        !stdout.contains("left running") && !stdout.contains("kill failed"),
+        "{stdout}"
+    );
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
+}
+
+#[test]
+fn only_an_unexpected_api_revision_warns() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let stderr_at = |revision: u32| {
+        let mut cmd = lab.command(&["--dry", "--", "echo", "hi"]);
+        cmd.env("FLEET_SHIM_WHOAMI_API_REVISION", revision.to_string());
+        let o = cmd.output().unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    let expected = rex_fleet::rex::EXPECTED_API_REVISION;
+    let quiet = stderr_at(expected);
+    assert!(!quiet.contains("api revision"), "{quiet}");
+    let warned = stderr_at(expected + 1);
+    assert!(
+        warned.contains(&format!(
+            "warning: rex api revision is {}, this build was written against {expected}",
+            expected + 1
+        )),
+        "{warned}"
+    );
+}
+
 fn spawn_sleeper(lab: &Lab) -> std::process::Child {
     lab.command(&["--yes", "--timeout", "120s", "--", "sleep", "300"])
         .stdout(Stdio::piped())

@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -268,7 +269,11 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
                     real: String::new(),
                     disposition: Disposition::Skipped {
                         kind: ErrorKind::InvalidLabel,
-                        detail: "label has characters that are not safe to pass on".into(),
+                        detail: if h.label.is_empty() {
+                            "rex hosts list gave this host no usable label".into()
+                        } else {
+                            "label has characters that are not safe to pass on".into()
+                        },
                     },
                 };
             }
@@ -310,6 +315,8 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
 
 type ReachMap = HashMap<String, Reach>;
 
+const CONFLICTING_ROWS: &str = "conflicting rows from rex hosts check";
+
 /// One `rex hosts check`. Any trouble reading it marks every host unreachable:
 /// a run never executes blind.
 async fn reachability(
@@ -343,10 +350,26 @@ async fn reachability(
     }
     let rows = hosts::parse_hosts_check(&o.stdout_text())
         .map_err(|e| (ErrorKind::CheckUnparsed, clean_line(&format!("{e:#}"))))?;
-    Ok(rows
-        .into_iter()
-        .map(|(l, r)| (l.to_ascii_lowercase(), r))
-        .collect())
+    Ok(fold_reach(rows))
+}
+
+/// Keyed by lowercased identity. Rows for one host that disagree are not trusted
+/// either way: a run never executes on contradictory evidence.
+fn fold_reach(rows: Vec<(String, Reach)>) -> ReachMap {
+    let mut map = ReachMap::new();
+    for (label, reach) in rows {
+        match map.entry(label.to_ascii_lowercase()) {
+            Entry::Vacant(e) => {
+                e.insert(reach);
+            }
+            Entry::Occupied(mut e) => {
+                if *e.get() != reach {
+                    e.insert(Reach::Unreachable(CONFLICTING_ROWS.into()));
+                }
+            }
+        }
+    }
+    map
 }
 
 /// SIGINT, SIGTERM and SIGHUP (a closed terminal or a dropped SSH connection) all clean up.
@@ -392,5 +415,69 @@ impl Recorder {
 
     fn host_event(&self, result: &HostResult) {
         self.write(|common| HostEvent::finished(common, result));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fold(json: &str) -> ReachMap {
+        fold_reach(hosts::parse_hosts_check(json).unwrap())
+    }
+
+    fn conflict() -> Reach {
+        Reach::Unreachable(CONFLICTING_ROWS.into())
+    }
+
+    #[test]
+    fn rows_that_disagree_about_one_host_make_it_unreachable() {
+        let json = include_str!("../tests/fixtures/hosts_check_conflicting_rows.json");
+        let map = fold(json);
+        assert_eq!(map["alpha"], conflict());
+        assert_eq!(map["bravo"], Reach::Reachable);
+        assert_eq!(map.len(), 2);
+        // The order of the rows does not matter, and a later agreeing row does not undo it.
+        let map = fold(
+            r#"[{"host":"ALPHA","status":"reachable"},
+                {"label":"alpha","status":"down"},
+                {"label":"Alpha","status":"reachable"}]"#,
+        );
+        assert_eq!(map["alpha"], conflict());
+    }
+
+    #[test]
+    fn identical_duplicate_rows_are_kept() {
+        let map = fold(
+            r#"[{"label":"alpha","status":"reachable"},
+                {"host":"ALPHA","reachable":true},
+                {"label":"bravo","status":"down","detail":"x"},
+                {"label":"bravo","status":"down","detail":"x"}]"#,
+        );
+        assert_eq!(map["alpha"], Reach::Reachable);
+        assert_eq!(map["bravo"], Reach::Unreachable("down: x".into()));
+    }
+
+    #[test]
+    fn the_alias_fixtures_fold_without_a_conflict() {
+        for json in [
+            include_str!("../tests/fixtures/hosts_check_mixed.json"),
+            include_str!("../tests/fixtures/hosts_check_alias_host.json"),
+            include_str!("../tests/fixtures/hosts_check_alias_name.json"),
+            include_str!("../tests/fixtures/hosts_check_alias_mixed.json"),
+            include_str!("../tests/fixtures/hosts_check_missing_host.json"),
+        ] {
+            let map = fold(json);
+            assert_eq!(map["alpha"], Reach::Reachable);
+            assert_eq!(
+                map["charlie"],
+                Reach::Unreachable("down: connection answered, not a Rex server".into())
+            );
+            assert!(map.values().all(|r| *r != conflict()));
+        }
+        let mixed = fold(include_str!(
+            "../tests/fixtures/hosts_check_alias_mixed.json"
+        ));
+        assert_eq!(mixed["charlie.example.ts.net"], Reach::Reachable);
     }
 }

@@ -8,12 +8,19 @@ W="$(mktemp -d "$TMPDIR/install-test.XXXXXX")"
 trap 'rm -rf "$W"' EXIT
 fail() { echo "install.sh test: $*" >&2; exit 1; }
 
+# release REPO VERSION: commit a Cargo.toml declaring VERSION (a release tag must match it).
+release() {
+  printf '[package]\nname = "demo"\nversion = "%s"\n' "$2" > "$1/Cargo.toml"
+  git -C "$1" add Cargo.toml
+  git -C "$1" -c user.name=t -c user.email=t@example.com commit -q -m "version $2"
+}
+
 # Demo upstream: one tagged release, then a newer commit on main.
 UP="$W/upstream"
 git init -q -b main "$UP"
-git -C "$UP" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m one
+release "$UP" 0.1.0
 git -C "$UP" tag v0.1.0
-git -C "$UP" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m two
+release "$UP" 0.2.0
 
 run() { HOME="$W/home" SRC_DIR="$W/src" PREFIX="$W/prefix" REPO_URL="$UP" NO_BUILD=1 PATH="/usr/bin:/bin:$PATH" bash "$ROOT/install.sh" 2>&1; }
 mkdir -p "$W/home"
@@ -68,5 +75,89 @@ mkdir -p "$W/prefix/bin"
 printf '#!/bin/sh\nexit 0\n' > "$W/prefix/bin/fleet"; chmod +x "$W/prefix/bin/fleet"
 out="$(run)"
 echo "$out" | grep -q 'fleet --help ok' && fail "false ok after NO_BUILD"
+
+# Only strict vX.Y.Z tags are releases, on a fresh clone and on update.
+UP3="$W/releases"
+git init -q -b main "$UP3"
+release "$UP3" 0.4.0
+git -C "$UP3" tag v0.4.0
+release "$UP3" 0.5.0-rc1
+git -C "$UP3" tag v0.5.0-rc1
+git -C "$UP3" tag vendor-import
+git -C "$UP3" tag v9
+run3() { HOME="$W/home" SRC_DIR="$W/src4" PREFIX="$W/prefix" REPO_URL="$UP3" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1; }
+head3() { git -C "$W/src4" rev-parse HEAD; }
+for _ in 1 2; do
+  run3 >/dev/null
+  [ "$(head3)" = "$(git -C "$UP3" rev-parse 'v0.4.0^{commit}')" ] || fail "pre-release or non-version tag was selected"
+done
+release "$UP3" 0.5.0
+git -C "$UP3" tag v0.5.0
+run3 >/dev/null
+[ "$(head3)" = "$(git -C "$UP3" rev-parse 'v0.5.0^{commit}')" ] || fail "update did not move to v0.5.0"
+
+# A release yanked upstream is no longer selected.
+git -C "$UP3" tag -d v0.5.0 >/dev/null
+run3 >/dev/null
+[ "$(head3)" = "$(git -C "$UP3" rev-parse 'v0.4.0^{commit}')" ] || fail "yanked tag was still selected"
+[ -z "$(git -C "$W/src4" tag --list v0.5.0)" ] || fail "yanked tag was not pruned"
+
+# A tag moved upstream does not break the update, and HEAD follows it.
+release "$UP3" 0.4.0
+git -C "$UP3" tag -f v0.4.0 >/dev/null
+out="$(run3)" || fail "moved tag broke the update: $out"
+[ "$(head3)" = "$(git -C "$UP3" rev-parse main)" ] || fail "HEAD did not follow the moved tag"
+
+# A release tag whose Cargo.toml declares another version is refused, selected or pinned.
+release "$UP3" 0.6.0
+git -C "$UP3" tag v0.7.0
+if out="$(run3)"; then fail "mislabelled release tag was installed"; fi
+echo "$out" | grep -q "tag v0.7.0 declares Cargo version 0.6.0" || fail "mislabelled tag message: $out"
+if out="$(REF=v0.7.0 run3)"; then fail "pinned mislabelled release tag was installed"; fi
+REF="$(git -C "$UP3" rev-parse main)" run3 >/dev/null || fail "commit REF was refused"
+git -C "$UP3" tag -d v0.7.0 >/dev/null
+
+# A relative PREFIX is anchored to the caller's directory, not to SRC_DIR where the build runs.
+mkdir -p "$W/cwd"
+out="$(cd "$W/cwd" && HOME="$W/home" SRC_DIR="$W/src4" PREFIX=local REPO_URL="$UP3" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)"
+echo "$out" | grep -q "PREFIX=$W/cwd/local mise run install" || fail "relative PREFIX was not made absolute: $out"
+
+# Builds use a stand-in mise (never the real one): it either installs a stub fleet or does nothing.
+mkdir -p "$W/fakebin"
+cat > "$W/fakebin/mise" <<'MISE'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$*" = "run install" ] && [ -z "${FAKE_MISE_INSTALLS_NOTHING:-}" ] || exit 0
+mkdir -p "$PREFIX/bin"
+printf '#!/bin/sh\nexit 0\n' > "$PREFIX/bin/fleet"
+chmod +x "$PREFIX/bin/fleet"
+MISE
+chmod +x "$W/fakebin/mise"
+build() { HOME="$W/home" SRC_DIR="$W/src4" REPO_URL="$UP3" PATH="$W/fakebin:$PATH" bash "$ROOT/install.sh" 2>&1; }
+out="$(cd "$W/cwd" && PREFIX=local build)" || fail "relative PREFIX build failed: $out"
+[ -x "$W/cwd/local/bin/fleet" ] || fail "relative PREFIX did not install into the caller's directory"
+[ ! -e "$W/src4/local" ] || fail "relative PREFIX installed into SRC_DIR"
+echo "$out" | grep -q "fleet --help ok ($W/cwd/local/bin/fleet)" || fail "missing smoke check: $out"
+
+# A build that installs no fleet binary fails instead of exiting 0.
+if out="$(PREFIX="$W/empty-prefix" FAKE_MISE_INSTALLS_NOTHING=1 build)"; then fail "build without a binary exited 0"; fi
+echo "$out" | grep -q "did not install an executable $W/empty-prefix/bin/fleet" || fail "missing-binary message: $out"
+
+# No mise and no NO_BUILD: keep the hint, but exit non-zero because nothing was built.
+mkdir -p "$W/nomise"
+tools_ok=1
+for tool in git dirname mkdir sed awk cat; do
+  tool_path="$(command -v "$tool")" && [ -x "$tool_path" ] && ln -s "$tool_path" "$W/nomise/$tool" || tools_ok=""
+done
+if [ -n "$tools_ok" ] && ! PATH="$W/nomise" command -v mise >/dev/null; then
+  bash_path="$(command -v bash)"
+  if out="$(HOME="$W/home" SRC_DIR="$W/src4" PREFIX="$W/prefix" REPO_URL="$UP3" PATH="$W/nomise" "$bash_path" "$ROOT/install.sh" 2>&1)"; then
+    fail "missing mise exited 0"
+  fi
+  echo "$out" | grep -q "mise is not on PATH" || fail "missing mise message: $out"
+  echo "$out" | grep -q "mise trust && mise install" || fail "missing mise dropped the build instructions: $out"
+else
+  echo "install.sh test: skipped the missing-mise case (could not build a PATH without mise)" >&2
+fi
 
 echo "INSTALL_SH_OK"

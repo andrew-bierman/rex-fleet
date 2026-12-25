@@ -28,7 +28,7 @@ Known limits:
 - Concurrency is per `fleet` run. Two runs can hit the same host. Server session and block caps are reported as `error_kind: cap` and not retried.
 - The host list is whatever the local Rex lists.
 - A check row is attributed only when its identity (`label`, `host` or `name`, first one present) equals the configured label ignoring case. An alias value that differs from every listed label attributes nothing and that host reports `rex hosts check did not report this host`; there is no fuzzy alias matching.
-- `rex` is preview software. `src/rex.rs` is the only place that builds its flags. An API revision other than 19 prints a warning.
+- `rex` is preview software. `src/rex.rs` is the only place that builds its flags. An API revision other than 31 (Rex `1.0.1`) prints a warning.
 
 The reasoning behind these (scrollback numbers, orphan recovery, id validation) is in [DESIGN.md](DESIGN.md).
 
@@ -42,7 +42,7 @@ Still untested against real remote hosts:
 - Whether `rex -S LABEL` accepts every label `hosts list` prints, and what `--autostart=false` does against a remote with no server.
 - That `bash` exists on every target, and remote permission or auth failures.
 - A fleet of more than a handful of hosts, and commands that run for hours.
-- Rex version pairs beyond the trial above and the local `0.1.0-preview.22` tests.
+- Rex version pairs beyond the trial above and the local `1.0.1` (API 31) tests.
 - A cold install on a machine with no Rust toolchain and no build cache, and its timing.
 
 Tested by running it: unit tests for classification, parsing, selection, sanitising, records and the safety rules. End-to-end runs against the real `rex` CLI and throwaway local servers (only the host list and reachability check come from fixtures) for success, a failing command, exit 1 versus timeout, cancel (SIGINT, SIGTERM, SIGHUP, double SIGINT, queued hosts), orphan recovery after a hung or truncated `new`, hostile ids, label collisions, unreachable and garbage-check simulation, a dead address, server caps, `--keep-panes`, duplicate session labels, ANSI, wrapped and huge output, empty and unsafe input, and `--dry`.

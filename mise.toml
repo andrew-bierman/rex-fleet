@@ -20,11 +20,15 @@ mkdir -p "$bin_dir" && install -m 755 "$CARGO_TARGET_DIR/release/fleet" "$bin_di
 
 [tasks.test]
 description = "Unit, CLI and docs tests (no Rex server needed)"
-run = "mkdir -p \"$TMPDIR\" && cargo test --locked --lib --bins --test cli --test docs"
+run = "mkdir -p \"$TMPDIR\" && cargo test --locked --lib --bins --test cli --test docs --test safety"
 
 [tasks."test:e2e"]
 description = "End-to-end tests against throwaway local Rex servers (needs rex on PATH)"
-run = "mkdir -p \"$TMPDIR\" && cargo test --locked --test e2e -- --test-threads=4"
+# Rex sockets need a short path, so the test labs get their own directory (as scripts/e2e does).
+run = '''
+export REX_FLEET_TEST_TMPDIR="${REX_FLEET_TEST_TMPDIR:-$HOME/.cache/rex-e2e}"
+mkdir -p "$TMPDIR" "$REX_FLEET_TEST_TMPDIR" && cargo test --locked --test e2e -- --test-threads=4
+'''
 
 [tasks."test:install"]
 description = "Test install.sh against a throwaway repo (no build, no network)"
