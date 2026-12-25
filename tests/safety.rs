@@ -82,3 +82,27 @@ fn allow_secret_args_lifts_the_refusal() {
     assert!(!text.contains(REFUSAL), "{text}");
     assert_eq!(code, 70, "{text}");
 }
+
+/// The scan for secrets inside a script split it with shlex, which leaves a carriage return,
+/// a form feed or a no-break space inside a word, and then recursed on that word for ever:
+/// any CRLF script aborted fleet with a stack overflow before anything ran.
+#[test]
+fn odd_whitespace_in_an_argument_does_not_crash_the_secret_check() {
+    for args in [
+        vec!["--yes", "--", "echo a\r\necho b"],
+        vec!["--yes", "--", "echo", "a\u{a0}b"],
+        vec!["--yes", "--", "printf a\u{c}b"],
+        vec!["--yes", "--", "echo こんにちは\u{3000}世界"],
+        vec!["--dry", "--", "echo", "a\rb"],
+        vec!["--yes", "--allow-secret-args", "--", "echo a\r\necho b"],
+    ] {
+        let (code, text) = fleet_run(&args);
+        assert!(!text.contains("overflowed"), "{args:?}: {text}");
+        assert!(!text.contains(REFUSAL), "{args:?}: {text}");
+        assert_eq!(code, 70, "{args:?}: {text}");
+    }
+    let (code, text) = fleet_run(&["--yes", "--", "mysql --password hunter2\r\n"]);
+    assert_eq!(code, 64, "{text}");
+    assert!(text.contains(REFUSAL), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+}

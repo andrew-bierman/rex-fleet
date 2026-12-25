@@ -140,6 +140,16 @@ fn a_brace_glob_selects_its_alternates() {
     assert!(out.contains("web-1") && out.contains("web-2"), "{out}");
     assert!(!out.contains("db-1"), "{out}");
 
+    // Whitespace after the comma is not part of the label: it used to select web-1 alone.
+    let (code, out, err) = fleet_with_hosts(
+        "brace-spaced",
+        WEB_AND_DB,
+        WEB_AND_DB_UP,
+        &["run", "--dry", "--hosts", "web-{1, 2}", "--", "uptime"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("hosts (2 selected, 2 will run)"), "{out}");
+
     let (code, _, err) = fleet_with_hosts(
         "brace-unclosed",
         WEB_AND_DB,
@@ -430,4 +440,19 @@ fn output_that_is_not_utf8_stays_under_max_output() {
     let saved = std::fs::metadata(run.path().join("h0.txt")).unwrap().len();
     assert!((1000..=1024).contains(&saved), "{saved} bytes");
     assert!(out.contains("(tail)"), "not flagged as truncated: {out}");
+}
+
+#[test]
+fn check_rows_wrapped_like_list_rows_or_with_an_empty_label_still_identify_their_host() {
+    let (code, out, err) = fleet_with_hosts(
+        "check-shapes",
+        r#"{"hosts":[{"label":"alpha"},{"label":"bravo"},{"label":"charlie"}]}"#,
+        r#"[{"host":{"label":"alpha"},"status":"reachable"},
+            {"label":"","host":"bravo","status":"reachable"},
+            {"label":"charlie","status":{"code":"up"},"reachable":true}]"#,
+        &["run", "--dry", "--", "uptime"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("hosts (3 selected, 2 will run)"), "{out}");
+    assert!(out.contains("unreadable status"), "{out}");
 }

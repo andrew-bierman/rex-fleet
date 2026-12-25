@@ -45,6 +45,24 @@ impl Output {
     }
 }
 
+/// SIGKILLs a child's process group when dropped, unless disarmed with `None`. The child
+/// was started with `process_group(0)`, so its pid is the group id.
+struct GroupKill(Option<u32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take().and_then(|pid| i32::try_from(pid).ok())
+            && pid > 1
+        {
+            // SAFETY: `kill` takes plain integers. The id cannot name another group: it
+            // stays reserved until the child is reaped and every member of its group is gone.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RexClient {
     bin: PathBuf,
@@ -205,6 +223,10 @@ impl RexClient {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("could not start {}", self.bin.display()))?;
+        // `kill_on_drop` and `Child::kill` signal one pid. When `rex` is a wrapper script
+        // the real process is another member of the group and would outlive a guard expiry
+        // or a cancelled call, so the whole group is killed unless the call finished.
+        let mut group = GroupKill(child.id());
         let stdout = child.stdout.take().context("no stdout pipe")?;
         let stderr = child.stderr.take().context("no stderr pipe")?;
         let work = async {
@@ -217,6 +239,7 @@ impl RexClient {
         };
         match tokio::time::timeout(guard, work).await {
             Ok((out, err, status)) => {
+                group.0 = None;
                 let out = out.context("reading rex stdout")?;
                 let err = err.context("reading rex stderr")?;
                 let status = status.context("waiting for rex")?;
@@ -230,6 +253,7 @@ impl RexClient {
                 })
             }
             Err(_) => {
+                drop(group);
                 let _ = child.kill().await;
                 Ok(Output {
                     guard_expired: true,
@@ -237,6 +261,11 @@ impl RexClient {
                 })
             }
         }
+    }
+
+    /// The longest a `rex new` call can take before its guard cuts it off.
+    pub fn new_guard(&self) -> Duration {
+        self.call_timeout + Duration::from_secs(5)
     }
 
     async fn call(

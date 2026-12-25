@@ -59,6 +59,8 @@ USAGE
     # instead of lingering or aborting the fetch ("would clobber existing tag").
     git -C "$SRC_DIR" fetch -q --prune --force origin \
       '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+    # A fetch never moves origin/HEAD: follow a default branch that was renamed upstream.
+    git -C "$SRC_DIR" remote set-head origin -a >/dev/null 2>&1 || true
   else
     mkdir -p "$(dirname "$SRC_DIR")"
     git clone -q "$REPO_URL" "$SRC_DIR"
@@ -79,10 +81,20 @@ USAGE
     REF="$(git -C "$SRC_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##' || true)"
   fi
   [ -n "$REF" ] || { echo "error: cannot determine the default branch of $REPO_URL; set REF=" >&2; exit 1; }
-  # A branch name means the remote branch, so re-runs pick up new commits.
-  local TARGET="$REF"
-  if git -C "$SRC_DIR" rev-parse -q --verify "refs/remotes/origin/$REF" >/dev/null; then
+  # A branch name means the remote branch, so re-runs pick up new commits. A release name
+  # means the tag even when a branch shares it: the branch would dodge the version check below.
+  local TARGET="$REF" is_release=""
+  if [[ "$REF" =~ $release_tag ]] &&
+     git -C "$SRC_DIR" rev-parse -q --verify "refs/tags/$REF" >/dev/null; then
+    TARGET="refs/tags/$REF"
+    is_release=1
+  elif git -C "$SRC_DIR" rev-parse -q --verify "refs/remotes/origin/$REF" >/dev/null; then
     TARGET="origin/$REF"
+  elif ! git -C "$SRC_DIR" rev-parse -q --verify "refs/tags/$REF" >/dev/null &&
+       git -C "$SRC_DIR" rev-parse -q --verify "refs/heads/$REF" >/dev/null; then
+    # Only the local branch left by `git clone` has this name now, and it follows nothing.
+    echo "error: branch $REF no longer exists in $REPO_URL; set REF= to a branch, tag or commit" >&2
+    exit 1
   fi
   # Resolved first: `git checkout docs` would take a REF that is no revision for a path, change
   # nothing and let the old checkout be built under the new name.
@@ -96,8 +108,7 @@ USAGE
     declared="$(awk -F'"' '/^\[/ { package = ($0 ~ /^\[package\]/) }
       package && /^version[[:space:]]*=/ { print $2; exit }' "$SRC_DIR/Cargo.toml")"
   fi
-  if [ "$TARGET" = "$REF" ] && [[ "$REF" =~ $release_tag ]] &&
-     git -C "$SRC_DIR" rev-parse -q --verify "refs/tags/$REF" >/dev/null; then
+  if [ -n "$is_release" ]; then
     if [ "v$declared" != "$REF" ]; then
       echo "error: tag $REF declares Cargo version ${declared:-<missing>}; refusing to install a mislabelled release (set REF= to a commit to override)" >&2
       exit 1
