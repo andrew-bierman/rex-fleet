@@ -10,3 +10,8 @@ install. A version bump on `main` may be newer than the release. For example,
 The installer CI case with `NO_BUILD=1` verifies tag selection, so keep that
 evidence distinct from a build and a remote smoke. See the
 [pilot roadmap](docs/ROADMAP.md).
+
+Merging a `Cargo.toml` version bump to `main` publishes it. The
+[release workflow](.github/workflows/release.yml) reruns CI on the merged
+commit, then creates the `v<version>` tag and GitHub release. Other pushes
+release nothing. A `v*` tag pushed by hand must match `Cargo.toml`.

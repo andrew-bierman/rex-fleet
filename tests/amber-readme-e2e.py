@@ -144,7 +144,18 @@ def main():
 
         amber_installer = root / "install-amber.sh"
         run_cmd(
-            ["curl", "-fsSL", "https://raw.githubusercontent.com/rawnly/amber/main/install.sh", "-o", str(amber_installer)],
+            [
+                "curl",
+                "-fsSL",
+                "--retry",
+                "4",
+                "--retry-delay",
+                "2",
+                "--retry-all-errors",
+                "https://raw.githubusercontent.com/rawnly/amber/main/install.sh",
+                "-o",
+                str(amber_installer),
+            ],
             env=env,
             timeout=60,
         )
