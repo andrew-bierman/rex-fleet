@@ -26,6 +26,11 @@ pub fn classify(stdout: &str, stderr: &str, code: Option<i32>) -> Outcome {
     if stderr.contains("block") && stderr.contains("closed") {
         return Outcome::Closed;
     }
+    // Exit 3 is "not found": the block or its session was gone before the wait began.
+    // An unknown or dead host is exit 4 (OBSERVED, rex 1.0.1).
+    if code == Some(3) && stderr.contains("not found") {
+        return Outcome::Closed;
+    }
     Outcome::Transport(describe(stderr, code))
 }
 
@@ -48,12 +53,23 @@ pub fn describe(stderr: &str, code: Option<i32>) -> String {
 }
 
 fn exit_code_in(stdout: &str) -> Option<i32> {
+    exit_payload(stdout).map(|(code, _)| code)
+}
+
+/// Why a command ended without an exit code of its own, such as `signal: killed`, which rex
+/// reports beside `exit_code: -1` (OBSERVED, rex 1.0.1).
+pub fn abnormal_exit(stdout: &str) -> Option<String> {
+    let (code, v) = exit_payload(stdout)?;
+    let why = v.get("error")?.as_str()?.trim();
+    (code < 0 && !why.is_empty()).then(|| why.to_string())
+}
+
+fn exit_payload(stdout: &str) -> Option<(i32, serde_json::Value)> {
     let trimmed = stdout.trim();
     let parse = |s: &str| {
-        serde_json::from_str::<serde_json::Value>(s)
-            .ok()
-            .and_then(|v| v.get("exit_code")?.as_i64())
-            .and_then(|n| i32::try_from(n).ok())
+        let v: serde_json::Value = serde_json::from_str(s).ok()?;
+        let code = i32::try_from(v.get("exit_code")?.as_i64()?).ok()?;
+        Some((code, v))
     };
     parse(trimmed).or_else(|| {
         trimmed
@@ -67,6 +83,26 @@ fn exit_code_in(stdout: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signal_death_carries_its_reason() {
+        let killed = "{\"exit_code\":-1,\"error\":\"signal: killed\"}\n";
+        assert_eq!(
+            classify(killed, "Error: signal: killed\n", Some(1)),
+            Outcome::Exited(-1)
+        );
+        assert_eq!(abnormal_exit(killed).as_deref(), Some("signal: killed"));
+        assert_eq!(abnormal_exit("{\"exit_code\":7}"), None);
+        assert_eq!(abnormal_exit(""), None);
+    }
+
+    #[test]
+    fn a_block_gone_before_the_wait_is_closed_but_a_lost_host_is_not() {
+        let gone = "Error: block or window target \"block:01a2\" not found\n";
+        assert_eq!(classify("", gone, Some(3)), Outcome::Closed);
+        let lost = "Error: connecting to Rex server: host not found\n";
+        assert!(matches!(classify("", lost, Some(4)), Outcome::Transport(_)));
+    }
 
     #[test]
     fn exit_zero_is_ok() {

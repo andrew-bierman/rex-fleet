@@ -5,7 +5,7 @@
 //! server on one. Docs cites are line numbers in the plain-text export of the public Rex docs (see docs/DESIGN.md).
 //! Global options `-S`, `--timeout`, `--autostart`: l.7587.
 
-use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -131,8 +131,12 @@ pub fn sessions_with_label(json: &str, label: &str) -> Option<Vec<String>> {
 
 /// Rex takes durations like `60s`; whole seconds, at least one.
 pub fn rex_duration(d: Duration) -> String {
-    let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
-    format!("{}s", secs.max(1))
+    format!("{}s", whole_secs(d))
+}
+
+/// The seconds `rex_duration` asks for, so messages name the limit that really applied.
+pub fn whole_secs(d: Duration) -> u64 {
+    (d.as_secs() + u64::from(d.subsec_nanos() > 0)).max(1)
 }
 
 impl RexClient {
@@ -279,8 +283,8 @@ impl RexClient {
         })
     }
 
-    /// `rex -S H new LABEL --json --keep-open -- ARGV...` (l.5882). The command is
-    /// executed directly, not through a shell (OBSERVED), so `argv` is passed as given.
+    /// `rex -S H new LABEL --json --keep-open -- ARGV...` (l.5882). `argv` arrives exactly as
+    /// given; the host's login shell only supplies its environment (OBSERVED, rex 1.0.1).
     pub async fn new_session(&self, host: &str, label: &str, argv: &[String]) -> Result<Output> {
         let mut sub = strings(&["new", label, "--json", "--keep-open", "--"]);
         sub.extend(argv.iter().cloned());
@@ -365,7 +369,7 @@ fn strings(v: &[&str]) -> Vec<String> {
 /// The environment rex needs to find its config and sockets, and nothing else.
 /// `REX_BLOCK`, `REX_SESSION`, `REX_CLIENT` and `REX_SERVER` are dropped on purpose:
 /// they tie a call to the Rex session fleet happens to run in.
-fn allowed_env() -> BTreeMap<String, String> {
+fn allowed_env() -> Vec<(OsString, OsString)> {
     const KEEP: &[&str] = &[
         "PATH",
         "HOME",
@@ -382,8 +386,12 @@ fn allowed_env() -> BTreeMap<String, String> {
         "REX_HOME",
         "REX_RUNTIME_DIR",
     ];
-    std::env::vars()
-        .filter(|(k, _)| KEEP.contains(&k.as_str()) || k.starts_with("FLEET_SHIM_"))
+    // Not `vars()`: that panics when any variable, even one dropped here, is not UTF-8.
+    std::env::vars_os()
+        .filter(|(k, _)| {
+            k.to_str()
+                .is_some_and(|k| KEEP.contains(&k) || k.starts_with("FLEET_SHIM_"))
+        })
         .collect()
 }
 
@@ -491,9 +499,10 @@ mod tests {
             std::env::set_var("AWS_SECRET_ACCESS_KEY", "nope");
         }
         let env = allowed_env();
-        assert!(!env.contains_key("REX_BLOCK"));
-        assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
-        assert!(env.contains_key("PATH"));
+        let has = |name: &str| env.iter().any(|(k, _)| k == name);
+        assert!(!has("REX_BLOCK"));
+        assert!(!has("AWS_SECRET_ACCESS_KEY"));
+        assert!(has("PATH"));
     }
 
     #[test]

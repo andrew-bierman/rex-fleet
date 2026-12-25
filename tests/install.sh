@@ -129,7 +129,7 @@ cat > "$W/fakebin/mise" <<'MISE'
 set -euo pipefail
 [ "$*" = "run install" ] && [ -z "${FAKE_MISE_INSTALLS_NOTHING:-}" ] || exit 0
 mkdir -p "$PREFIX/bin"
-printf '#!/bin/sh\nexit 0\n' > "$PREFIX/bin/fleet"
+printf '#!/bin/sh\necho "fleet %s"\n' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" > "$PREFIX/bin/fleet"
 chmod +x "$PREFIX/bin/fleet"
 MISE
 chmod +x "$W/fakebin/mise"
@@ -142,6 +142,22 @@ echo "$out" | grep -q "fleet --help ok ($W/cwd/local/bin/fleet)" || fail "missin
 # A build that installs no fleet binary fails instead of exiting 0.
 if out="$(PREFIX="$W/empty-prefix" FAKE_MISE_INSTALLS_NOTHING=1 build)"; then fail "build without a binary exited 0"; fi
 echo "$out" | grep -q "did not install an executable $W/empty-prefix/bin/fleet" || fail "missing-binary message: $out"
+
+# An older fleet left in PREFIX does not hide a build that installed nothing.
+mkdir -p "$W/stale-prefix/bin"
+printf '#!/bin/sh\necho "fleet 0.0.1"\n' > "$W/stale-prefix/bin/fleet"; chmod +x "$W/stale-prefix/bin/fleet"
+if out="$(PREFIX="$W/stale-prefix" FAKE_MISE_INSTALLS_NOTHING=1 build)"; then fail "stale binary passed as the new build"; fi
+echo "$out" | grep -q "reports 'fleet 0.0.1', not the version just built" || fail "stale-binary message: $out"
+
+# A different REPO_URL is refused instead of silently installing from the old origin.
+before="$(head3)"
+if out="$(HOME="$W/home" SRC_DIR="$W/src4" PREFIX="$W/prefix" REPO_URL="$UP" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)"; then fail "changed REPO_URL was ignored"; fi
+echo "$out" | grep -q "was cloned from $UP3, not $UP" || fail "changed REPO_URL message: $out"
+[ "$(head3)" = "$before" ] || fail "changed REPO_URL moved the checkout"
+
+# The printed build command survives being pasted when paths contain spaces.
+out="$(HOME="$W/home" SRC_DIR="$W/src sp" PREFIX="$W/pre fix" REPO_URL="$UP3" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)"
+(eval "$(echo "$out" | sed -n 's/^    \(cd .*\) && mise trust.*/\1/p')" && [ "$PWD" = "$W/src sp" ]) || fail "unquoted SRC_DIR: $out"
 
 # No mise and no NO_BUILD: keep the hint, but exit non-zero because nothing was built.
 mkdir -p "$W/nomise"

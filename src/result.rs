@@ -41,6 +41,8 @@ pub enum ErrorKind {
     Capture,
     Store,
     Interrupted,
+    /// The command was ended by a signal, so it has no exit code of its own.
+    Signal,
     Internal,
 }
 

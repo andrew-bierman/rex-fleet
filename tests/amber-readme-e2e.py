@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Real non-mocked E2E test for rex-fleet README Amber snippet (#24)."""
+"""The README's Amber snippet, verbatim, with real Rex and Amber, installing this checkout (#24).
+
+The snippet names the GitHub repo, so a plain run would clone and test the published release.
+Git's `insteadOf` in the fixture's HOME points that URL at a snapshot of the working tree,
+tagged with the version Cargo.toml declares.
+"""
 
 import json
 import os
@@ -62,6 +67,27 @@ def run_cmd(cmd, *, env, cwd=None, timeout=120, check=True):
     return res
 
 
+def snapshot(repo_root, root, env):
+    """Commit the working tree to a throwaway repo and make Git serve it as the GitHub repo."""
+    upstream = root / "upstream"
+    listed = run_cmd(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                     env=env, cwd=repo_root).stdout
+    for name in filter(None, listed.split("\0")):
+        if (repo_root / name).is_file():
+            (upstream / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo_root / name, upstream / name)
+    version = re.search(r'^version = "([^"]+)"', (upstream / "Cargo.toml").read_text(), re.MULTILINE).group(1)
+    (root / ".gitconfig").write_text(
+        "[user]\n\tname = fixture\n\temail = fixture@example.invalid\n"
+        f'[url "file://{upstream}"]\n'
+        "\tinsteadOf = https://github.com/andrew-bierman/rex-fleet.git\n", encoding="utf-8")
+    for cmd in (["init", "-q", "-b", "main"], ["add", "-A", "-f"], ["commit", "-q", "-m", "snapshot"],
+                ["tag", f"v{version}"]):
+        run_cmd(["git", *cmd], env=env, cwd=upstream)
+    commit = run_cmd(["git", "rev-parse", "HEAD"], env=env, cwd=upstream).stdout.strip()
+    return version, commit
+
+
 def main():
     repo_root = Path(__file__).resolve().parent.parent
     rex_bin = shutil.which("rex")
@@ -91,6 +117,7 @@ def main():
             "TMPDIR": str(root),
             "LC_ALL": "C",
             "REX_SERVER": endpoint,
+            "REX_RUNTIME_DIR": str(root / "runtime"),
             "GIT_TERMINAL_PROMPT": "0",
             "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "3"),
             "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -103,6 +130,8 @@ def main():
             d = root / name.lower()
             d.mkdir(mode=0o700)
             env[f"XDG_{name}_HOME" if name != "RUNTIME" else "XDG_RUNTIME_DIR"] = str(d)
+
+        version, commit = snapshot(repo_root, root, env)
 
         for cfg_link in (root / "config/rex/init.lua", root / ".config/rex/init.lua"):
             cfg_link.parent.mkdir(parents=True, exist_ok=True)
@@ -189,6 +218,10 @@ def main():
                 ):
                     raise AssertionError(f"Plugin did not install/load cleanly: {plugin}")
 
+                head = run_cmd(["git", "-C", plugin["dir"], "rev-parse", "HEAD"], env=env).stdout.strip()
+                if head != commit:
+                    raise AssertionError(f"Amber installed {head}, not this checkout ({commit})")
+
                 fleet_bin = root / "data/rex/plugins/.amber/bin/fleet"
                 if not (fleet_bin.is_file() and os.access(fleet_bin, os.X_OK)):
                     raise AssertionError(f"Missing built fleet binary at {fleet_bin}")
@@ -198,8 +231,15 @@ def main():
                 ).stdout.splitlines()
                 if len(path_check) < 2 or Path(path_check[0]).resolve() != fleet_bin.resolve():
                     raise AssertionError(f"amber init sh did not resolve fleet to {fleet_bin}: {path_check}")
-                if not path_check[1].startswith("fleet "):
+                if path_check[1] != f"fleet {version}":
                     raise AssertionError(f"Unexpected fleet --version output: {path_check[1]!r}")
+                # Amber calls setup with its own context: the module must find the built binary.
+                probe = root / "probe.lua"
+                probe.write_text(init_lua.read_text(encoding="utf-8")
+                                 + 'return require("rex_fleet").bin()\n', encoding="utf-8")
+                located = json.loads(run_cmd(["rex", "do", str(probe), "--json"], env=env).stdout)
+                if Path(located).resolve() != fleet_bin.resolve():
+                    raise AssertionError(f"rex_fleet.bin() is {located!r}, not {fleet_bin}")
             except Exception:
                 log.seek(0)
                 sys.stderr.write(log.read())

@@ -14,12 +14,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::classify::describe;
 use crate::cli::RunArgs;
-use crate::exec::{Ctx, Registry, fan_out};
+use crate::exec::{Ctx, Registry, fan_out, manual_cleanup};
 use crate::hosts::{self, HostEntry, Reach};
 use crate::records::{CMD_BYTES, Common, HostEvent, RunFinish, RunStart, truncate_cmd};
 use crate::report::{Disposition, PlanView, Planned, render_dry_run, render_plan, render_summary};
 use crate::result::{Counts, ErrorKind, HostResult, State};
-use crate::rex::{EXPECTED_API_REVISION, RexClient};
+use crate::rex::{EXPECTED_API_REVISION, RexClient, whole_secs};
 use crate::safety;
 use crate::sanitize::{clean_line, display_label, valid_label};
 use crate::store::Store;
@@ -77,8 +77,8 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         argv: &prepared.argv,
         wrapped: prepared.wrapped,
         rex_version: rex_version.clone(),
-        timeout_s: args.timeout.as_secs().max(1),
-        check_timeout_s: args.check_timeout.as_secs().max(1),
+        timeout_s: whole_secs(args.timeout),
+        check_timeout_s: whole_secs(args.check_timeout),
         parallel: usize::from(args.parallel),
         max_output: args.max_output as u64,
         keep_panes: args.keep_panes,
@@ -129,15 +129,18 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "unknown".into());
-    let session_label = std::env::var("FLEET_SESSION_LABEL")
+    let label_override = std::env::var("FLEET_SESSION_LABEL")
         .ok()
-        .filter(|l| valid_label(l))
-        .unwrap_or_else(|| format!("fleet-{}", run_id[18..].to_lowercase()));
+        .filter(|l| valid_label(l));
+    let label_is_unique = label_override.is_none();
+    let session_label =
+        label_override.unwrap_or_else(|| format!("fleet-{}", run_id[18..].to_lowercase()));
     let ctx = Arc::new(Ctx {
         rex,
         store: store.clone(),
         run_id: run_id.clone(),
         session_label,
+        label_is_unique,
         argv: prepared.argv.clone(),
         timeout: args.timeout,
         keep_panes: args.keep_panes,
@@ -389,6 +392,10 @@ fn watch_signals(ctx: Arc<Ctx>) -> Result<tokio::task::JoinHandle<()>, Fail> {
         tokio::select! { _ = int.recv() => {}, _ = term.recv() => {}, _ = hup.recv() => {} }
         for (session, host) in ctx.registry.snapshot() {
             ctx.rex.spawn_kill_detached(&host, &session);
+        }
+        for host in ctx.registry.hosts_creating() {
+            let warning = manual_cleanup(&host, &ctx.session_label, "`rex new` was still running");
+            let _ = writeln!(std::io::stderr(), "fleet: WARNING: {warning}");
         }
         std::process::exit(130);
     }))

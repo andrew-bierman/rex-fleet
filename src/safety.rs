@@ -12,8 +12,8 @@ pub struct Prepared {
 
 /// Turn what followed `--` into the argv handed to `rex new`.
 ///
-/// Rex executes the command directly, not through a shell (OBSERVED: `echo a; false`
-/// as one string gives exit 127), so a lone argument that contains whitespace is taken
+/// Rex does not parse the command as shell syntax (OBSERVED: `echo a; false` as one
+/// string gives exit 127), so a lone argument that contains whitespace is taken
 /// to be a script and wrapped as `bash -c`. More than one argument passes through exactly.
 pub fn prepare_command(args: &[String]) -> Result<Prepared, String> {
     if args.is_empty() || args.iter().all(|a| a.trim().is_empty()) {
@@ -39,9 +39,10 @@ pub fn prepare_command(args: &[String]) -> Result<Prepared, String> {
     })
 }
 
+// The name may be a quoted JSON key, itself escaped inside a script (`\"password\":`).
 // The value must start with a real character: `grep 'auth: ' file` has only a closing quote there.
 static SECRET_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(token|passw(?:or)?d|secret|(?:api|access|private)[_-]?key|auth|credential)([a-z0-9_-]*)\s*[=:]\s*(["']?[^\s"'])"#)
+    Regex::new(r#"(?i)(token|passw(?:or)?d|secret|(?:api|access|private)[_-]?key|auth|credential)([a-z0-9_-]*)(?:\\?["'])?\s*[=:]\s*(["']?[^\s"'])"#)
         .expect("static regex")
 });
 // Group 1 marks a switch such as `--no-password` or `--ask-password`, which takes no secret.
@@ -50,7 +51,10 @@ static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex")
 });
 static BEARER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)bearer\s+\S{8,}").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?i)bearer\s+(\S{8,})").expect("static regex"));
+// `Authorization: Bearer VALUE`: the scheme is not the secret, VALUE is.
+static AUTH_SCHEME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)^["']?(?:bearer|basic|token)\s+"#).expect("static regex"));
 static KNOWN_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.)")
         .expect("static regex")
@@ -78,11 +82,29 @@ fn names_a_secret(keyword: &str, tail: &str) -> bool {
 
 /// `$(...)`, `${...}`, `$NAME` or backticks: the secret is read on the host, not carried here.
 fn is_shell_expansion(value: &str) -> bool {
+    let value = value.strip_prefix('\\').unwrap_or(value);
     let value = value.strip_prefix('"').unwrap_or(value);
     value.starts_with('`')
         || value.strip_prefix('$').is_some_and(|rest| {
             rest.starts_with(|c: char| matches!(c, '(' | '{' | '_') || c.is_ascii_alphanumeric())
         })
+}
+
+fn after_scheme(value: &str) -> &str {
+    AUTH_SCHEME
+        .find(value)
+        .map_or(value, |scheme| &value[scheme.end()..])
+}
+
+fn has_bearer_token(arg: &str) -> bool {
+    BEARER
+        .captures_iter(arg)
+        .any(|caps| !is_shell_expansion(&caps[1]))
+}
+
+/// A secret-looking flag whose value, if it has one, is carried here and not read on the host.
+fn is_secret_flag_with(arg: &str, next: Option<&String>) -> bool {
+    is_secret_flag(arg) && !next.is_some_and(|value| is_shell_expansion(value))
 }
 
 fn has_secret_assignment(arg: &str) -> bool {
@@ -98,7 +120,7 @@ fn has_secret_assignment(arg: &str) -> bool {
                 .is_none_or(|before| !before.is_alphabetic());
         if starts_word
             && names_a_secret(keyword.as_str(), &caps[2])
-            && !is_shell_expansion(&arg[value.start()..])
+            && !is_shell_expansion(after_scheme(&arg[value.start()..]))
         {
             return true;
         }
@@ -134,7 +156,7 @@ fn script_carries(arg: &str) -> Option<&'static str> {
         let has_value = words
             .get(i + 1)
             .is_some_and(|next| !next.starts_with(['-', '<', '>', '|', '&', ';']));
-        if is_secret_flag(word) && has_value {
+        if has_value && is_secret_flag_with(word, words.get(i + 1)) {
             Some("a secret-looking flag")
         } else {
             script_carries(word)
@@ -150,9 +172,9 @@ pub fn secret_args(argv: &[String]) -> Vec<(usize, String)> {
         let n = i + 1;
         let why = if has_secret_assignment(arg) {
             format!("argument {n} looks like KEY=value for a secret")
-        } else if is_secret_flag(arg) {
+        } else if is_secret_flag_with(arg, argv.get(i + 1)) {
             format!("argument {n} is a secret-looking flag")
-        } else if BEARER.is_match(arg) {
+        } else if has_bearer_token(arg) {
             format!("argument {n} contains a bearer token")
         } else if KNOWN_TOKEN.is_match(arg) {
             format!("argument {n} contains a token in a well-known format")
@@ -319,6 +341,44 @@ mod tests {
             redact(&v(&["x", "--db-password", "hunter2", "ok"])),
             ["x", REDACTED, REDACTED, "ok"]
         );
+    }
+
+    #[test]
+    fn json_keys_name_secrets_too() {
+        for bad in [
+            v(&["curl", "-d", r#"{"password":"hunter2"}"#, "https://x"]),
+            v(&["curl", "-d", r#"{"user":"a", "api_key" : "abc123"}"#]),
+            v(&["bash", "-c", r#"curl -d '{"password":"hunter2"}' x"#]),
+            v(&["bash", "-c", r#"curl -d "{\"password\":\"hunter2\"}" x"#]),
+        ] {
+            assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
+        }
+        for ok in [
+            v(&["curl", "-d", r#"{"max_tokens":100,"author":"bob"}"#]),
+            v(&["bash", "-c", r#"curl -d "{\"password\":\"$PW\"}" x"#]),
+            v(&["bash", "-c", r#"grep -c '"password": ' /etc/app.json"#]),
+        ] {
+            assert!(secret_hits(&ok).is_empty(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn a_secret_read_on_the_host_is_not_flagged_but_a_literal_beside_it_is() {
+        for ok in [
+            r#"curl -H "Authorization: Bearer $(cat /etc/tok)" x"#,
+            r#"curl -H "Authorization: Bearer $API_TOKEN" x"#,
+            r#"curl -H "Authorization: Basic ${CREDS}" x"#,
+            r#"mysql --password "$DB_PW" -e 'select 1'"#,
+        ] {
+            assert!(secret_hits(&v(&["bash", "-c", ok])).is_empty(), "{ok}");
+        }
+        for bad in [
+            r#"curl -H "Authorization: Bearer $T" -H "Authorization: Bearer abcdefgh123" x"#,
+            r#"mysql --password "$DB_PW"; mysql --password hunter2"#,
+            r#"curl -H "Authorization: Bearer $T" -d password=hunter2 x"#,
+        ] {
+            assert!(!secret_hits(&v(&["bash", "-c", bad])).is_empty(), "{bad}");
+        }
     }
 
     #[test]

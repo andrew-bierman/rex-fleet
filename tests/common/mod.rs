@@ -47,6 +47,8 @@ fn isolate(command: &mut Command, home: &Path) {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_STATE_HOME", home.join("state-home"))
         .env("XDG_RUNTIME_DIR", home)
+        // Rex finds its home server (and so the live host list) through this one.
+        .env("REX_RUNTIME_DIR", home)
         .env("TMPDIR", home)
         .current_dir(home);
 }
@@ -196,7 +198,16 @@ impl Lab {
     pub fn new() -> Lab {
         let parent = env::var_os("REX_FLEET_TEST_TMPDIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+            .unwrap_or_else(|| {
+                let home = env::var_os("HOME").expect("HOME");
+                let dir = PathBuf::from(home).join(".cache/rex-e2e");
+                fs::create_dir_all(&dir).unwrap();
+                dir
+            });
+        assert!(
+            !parent.starts_with("/tmp"),
+            "REX_FLEET_TEST_TMPDIR must not be in /tmp, which may be RAM"
+        );
         assert!(
             parent.is_absolute()
                 && parent

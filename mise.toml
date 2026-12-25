@@ -1,9 +1,10 @@
 [tools]
 rust = { version = "1.96.1", components = "clippy,rustfmt" }
 
-# Build output and scratch space stay on the SSD, never in RAM-backed /tmp.
+# Scratch space stays on the SSD, never in RAM-backed /tmp. Build output is per checkout:
+# worktrees sharing one target directory would test or install each other's binaries.
 [env]
-CARGO_TARGET_DIR = "{{env.HOME}}/.cache/rex-fleet/target"
+CARGO_TARGET_DIR = "{{config_root}}/target"
 TMPDIR = "{{env.HOME}}/.cache/rex-fleet/tmp"
 
 [tasks.build]
@@ -15,7 +16,8 @@ description = "Build and copy fleet to $PREFIX/bin (default ~/.local/bin)"
 depends = ["build"]
 run = '''
 bin_dir="${PREFIX:-$HOME/.local}/bin"
-mkdir -p "$bin_dir" && install -m 755 "$CARGO_TARGET_DIR/release/fleet" "$bin_dir/fleet"
+mkdir -p "$bin_dir" && install -m 755 "$CARGO_TARGET_DIR/release/fleet" "$bin_dir/.fleet.new"
+mv -f "$bin_dir/.fleet.new" "$bin_dir/fleet"
 '''
 
 [tasks.test]
@@ -24,10 +26,15 @@ run = "mkdir -p \"$TMPDIR\" && cargo test --locked --lib --bins --test cli --tes
 
 [tasks."test:e2e"]
 description = "End-to-end tests against throwaway local Rex servers (needs rex on PATH)"
-# Rex sockets need a short path, so the test labs get their own directory (as scripts/e2e does).
+run = "scripts/e2e"
+
+[tasks."test:lua"]
+description = "Unit tests of the Amber Lua shim (needs luajit)"
 run = '''
-export REX_FLEET_TEST_TMPDIR="${REX_FLEET_TEST_TMPDIR:-$HOME/.cache/rex-e2e}"
-mkdir -p "$TMPDIR" "$REX_FLEET_TEST_TMPDIR" && cargo test --locked --test e2e -- --test-threads=4
+mkdir -p "$TMPDIR"
+scratch="$(mktemp -d "$TMPDIR/lua.XXXXXX")"
+trap 'rm -rf "${scratch:?}"' EXIT
+luajit tests/lua/setup_test.lua "$scratch"
 '''
 
 [tasks."test:install"]
@@ -46,5 +53,5 @@ cargo clippy --locked --all-targets -- -D warnings
 """
 
 [tasks.check]
-description = "Everything that needs no Rex server: formatting, clippy, unit, CLI and docs tests"
-depends = ["lint", "test"]
+description = "Everything that needs no Rex server: formatting, clippy, unit, CLI, docs and Lua tests"
+depends = ["lint", "test", "test:lua"]
