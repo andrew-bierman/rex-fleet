@@ -15,11 +15,13 @@ Idempotent: re-running updates the checkout and rebuilds.
 Env: SRC_DIR (default ~/.local/share/rex-fleet-src), PREFIX (default ~/.local; fleet goes in $PREFIX/bin),
      REPO_URL (default the GitHub repo), REF, NO_BUILD.
 Exits non-zero when nothing was installed: no mise on PATH (without NO_BUILD), REF=vX.Y.Z (or the latest
-tag) whose Cargo.toml declares another version, or a build that leaves no executable $PREFIX/bin/fleet.
+tag) whose Cargo.toml declares another version, REPO_URL differing from the origin of an existing SRC_DIR,
+or a build that does not leave the version it built in $PREFIX/bin/fleet.
 USAGE
       return 0 ;;
   esac
 
+  local repo_url_set="${REPO_URL:-}"
   local REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-fleet}"
   local SRC_DIR="${SRC_DIR:-$HOME/.local/share/rex-fleet-src}"
   local PREFIX="${PREFIX:-$HOME/.local}"
@@ -36,6 +38,13 @@ USAGE
   command -v rex >/dev/null || echo "warning: rex not found on PATH (needed at runtime; see README)" >&2
 
   if [ -d "$SRC_DIR/.git" ]; then
+    # An explicit REPO_URL must not be ignored in favour of the checkout's old origin.
+    local origin
+    origin="$(git -C "$SRC_DIR" config --get remote.origin.url || true)"
+    if [ -n "$repo_url_set" ] && [ "$origin" != "$REPO_URL" ]; then
+      echo "error: $SRC_DIR was cloned from ${origin:-<no origin>}, not $REPO_URL; set SRC_DIR elsewhere" >&2
+      exit 1
+    fi
     # SRC_DIR is installer-owned; refuse to build over local edits rather than discard them.
     if [ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no)" ]; then
       echo "error: $SRC_DIR has local changes; commit or discard them (or set SRC_DIR elsewhere)" >&2
@@ -72,13 +81,13 @@ USAGE
   fi
   git -C "$SRC_DIR" -c advice.detachedHead=false checkout -q "$TARGET"
   # A release tag must point at the version it names, or `fleet --version` would disagree with it.
+  local declared=""
+  if [ -f "$SRC_DIR/Cargo.toml" ]; then
+    declared="$(awk -F'"' '/^\[/ { package = ($0 ~ /^\[package\]/) }
+      package && /^version[[:space:]]*=/ { print $2; exit }' "$SRC_DIR/Cargo.toml")"
+  fi
   if [ "$TARGET" = "$REF" ] && [[ "$REF" =~ $release_tag ]] &&
      git -C "$SRC_DIR" rev-parse -q --verify "refs/tags/$REF" >/dev/null; then
-    local declared=""
-    if [ -f "$SRC_DIR/Cargo.toml" ]; then
-      declared="$(awk -F'"' '/^\[/ { package = ($0 ~ /^\[package\]/) }
-        package && /^version[[:space:]]*=/ { print $2; exit }' "$SRC_DIR/Cargo.toml")"
-    fi
     if [ "v$declared" != "$REF" ]; then
       echo "error: tag $REF declares Cargo version ${declared:-<missing>}; refusing to install a mislabelled release (set REF= to a commit to override)" >&2
       exit 1
@@ -93,7 +102,7 @@ USAGE
     built=1
   else
     echo "==> Next, to build and install fleet into $PREFIX/bin:"
-    echo "    cd $SRC_DIR && mise trust && mise install && PREFIX=$PREFIX mise run install"
+    printf '    cd %q && mise trust && mise install && PREFIX=%q mise run install\n' "$SRC_DIR" "$PREFIX"
     if [ -z "${NO_BUILD:-}" ]; then
       echo "error: mise is not on PATH, so nothing was built; install it from https://mise.jdx.dev and re-run" >&2
       exit 1
@@ -108,6 +117,10 @@ USAGE
   if [ -n "$built" ]; then
     [ -x "$PREFIX/bin/fleet" ] || { echo "error: the build did not install an executable $PREFIX/bin/fleet" >&2; exit 1; }
     "$PREFIX/bin/fleet" --help >/dev/null || { echo "error: $PREFIX/bin/fleet --help failed" >&2; exit 1; }
+    # An older fleet already in PREFIX would pass --help even if this build installed nothing.
+    local installed
+    installed="$("$PREFIX/bin/fleet" --version)" || installed=""
+    [ "$installed" = "fleet $declared" ] || { echo "error: $PREFIX/bin/fleet reports '$installed', not the version just built (fleet $declared)" >&2; exit 1; }
     echo "==> fleet --help ok ($PREFIX/bin/fleet)"
   fi
 }

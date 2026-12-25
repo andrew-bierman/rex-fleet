@@ -535,8 +535,14 @@ fn a_slow_hosts_check_is_not_waited_on_per_host_and_garbage_fails_closed() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha", "bravo"]);
     lab.write_check("this is not json");
-    let out = lab.run(&["--yes", "--", "echo", "hi"]);
-    assert_eq!(out.code, 2, "{}", out.stderr);
+    let started = std::time::Instant::now();
+    let mut cmd = lab.command(&["--yes", "--", "echo", "hi"]);
+    let out = cmd.env("FLEET_SHIM_CHECK_DELAY", "2").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "one check, not one per host"
+    );
     for h in ["alpha", "bravo"] {
         let e = lab.event(h);
         assert_eq!(
@@ -1064,7 +1070,8 @@ fn a_new_that_hangs_after_creating_the_session_is_recovered_by_label() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
     let mut cmd = lab.command(&["--yes", "--call-timeout", "1s", "--", "sleep", "300"]);
-    cmd.env("FLEET_SHIM_NEW_HANG", "1");
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_HANG", "1");
     let o = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(1), "{stdout}");
@@ -1084,7 +1091,8 @@ fn a_new_with_unparsable_json_is_recovered_by_label() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
     let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
-    cmd.env("FLEET_SHIM_NEW_TRUNCATE", "1");
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_TRUNCATE", "1");
     let o = cmd.output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     let e = lab.event("alpha");
@@ -1098,7 +1106,8 @@ fn hostile_ids_from_a_host_are_a_protocol_error_and_never_reach_argv() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
     let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
-    cmd.env("FLEET_SHIM_NEW_HOSTILE_IDS", "1");
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_HOSTILE_IDS", "1");
     let o = cmd.output().unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(lab.event("alpha")["error_kind"], "protocol");
@@ -1116,14 +1125,15 @@ fn when_orphans_cannot_be_listed_the_summary_says_what_to_run_by_hand() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
     let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
-    cmd.env("FLEET_SHIM_NEW_TRUNCATE", "1")
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_TRUNCATE", "1")
         .env("FLEET_SHIM_LS_FAIL", "1");
     let o = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(1));
     assert!(stdout.contains("WARNING: alpha"), "{stdout}");
     assert!(
-        stdout.contains("rex -S alpha ls") && stdout.contains("fleet-test"),
+        stdout.contains("rex -S alpha ls") && stdout.contains("session labelled fleet-"),
         "{stdout}"
     );
     assert!(lab.event("alpha")["orphan_warning"].is_string());
@@ -1131,6 +1141,119 @@ fn when_orphans_cannot_be_listed_the_summary_says_what_to_run_by_hand() {
     for s in lab.servers[0].sessions() {
         lab.servers[0].rex(&["kill", &s]);
     }
+}
+
+#[test]
+fn a_failed_new_never_kills_someone_elses_session_with_the_same_label() {
+    need_rex!();
+    // The server is full, and its one session carries the label fleet was told to use.
+    let mut lab = Lab::new();
+    let s = lab.add_server(Some(1), None);
+    lab.host("alpha", s);
+    let theirs = lab.servers[0].rex(&["new", LABEL, "--", "sleep", "300"]);
+    assert!(theirs.status.success());
+    let before = lab.servers[0].sessions();
+    let out = lab.run(&["--yes", "--", "echo", "hi"]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    let e = lab.event("alpha");
+    assert_eq!(e["error_kind"], "cap", "{e}");
+    assert_eq!(
+        lab.servers[0].sessions(),
+        before,
+        "killed a session it did not create"
+    );
+
+    // Same label, but the create may have worked: say so and leave both sessions alone.
+    let mut lab = Lab::new();
+    let s = lab.add_server(None, None);
+    lab.host("alpha", s);
+    assert!(
+        lab.servers[0]
+            .rex(&["new", LABEL, "--", "sleep", "300"])
+            .status
+            .success()
+    );
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    let o = cmd.env("FLEET_SHIM_NEW_TRUNCATE", "1").output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(lab.servers[0].sessions().len(), 2);
+    let e = lab.event("alpha");
+    let warning = e["orphan_warning"].as_str().unwrap();
+    assert!(warning.contains("FLEET_SESSION_LABEL is set"), "{warning}");
+}
+
+#[test]
+fn a_non_utf8_environment_variable_does_not_crash_fleet() {
+    need_rex!();
+    use std::os::unix::ffi::OsStrExt;
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "echo", "hi"]);
+    let o = cmd
+        .env("JUNK", std::ffi::OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+}
+
+#[test]
+fn a_session_killed_only_by_the_final_cleanup_is_reported_as_killed() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "echo", "hi"]);
+    let o = cmd.env("FLEET_SHIM_KILL_FAIL_TIMES", "2").output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{stdout}");
+    let e = lab.event("alpha");
+    assert_eq!(
+        (&e["killed"], e["kill_error"].is_null()),
+        (&Value::Bool(true), true),
+        "{e}"
+    );
+    assert!(!stdout.contains("left running"), "{stdout}");
+    assert!(lab.servers[0].sessions().is_empty());
+}
+
+#[test]
+fn an_interrupted_host_records_why_its_kill_failed() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut child = lab
+        .command(&["--yes", "--timeout", "120s", "--", "sleep", "300"])
+        .env("FLEET_SHIM_KILL_FAIL_TIMES", "99")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(lab.servers[0].wait_sessions(1, Duration::from_secs(20)));
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(wait_exit(&mut child, Duration::from_secs(30)), Some(130));
+    let e = lab.event("alpha");
+    assert_eq!(e["killed"], false, "{e}");
+    assert_eq!(e["kill_error"], "shim: kill failed", "{e}");
+}
+
+#[test]
+fn a_second_signal_during_new_names_the_session_it_may_leave() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut child = lab
+        .command(&["--yes", "--call-timeout", "60s", "--", "sleep", "300"])
+        .env("FLEET_SHIM_NEW_HANG", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(lab.servers[0].wait_sessions(1, Duration::from_secs(20)));
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    std::thread::sleep(Duration::from_millis(300));
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(wait_exit(&mut child, Duration::from_secs(10)), Some(130));
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(
+        stderr.contains("session labelled fleet-test may exist on alpha"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1181,7 +1304,7 @@ fn a_kill_that_fails_once_is_retried_and_reported_as_killed() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
     let mut cmd = lab.command(&["--yes", "--", "echo", "hi"]);
-    cmd.env("FLEET_SHIM_KILL_FAIL_ONCE", "1");
+    cmd.env("FLEET_SHIM_KILL_FAIL_TIMES", "1");
     let o = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(0), "{stdout}");

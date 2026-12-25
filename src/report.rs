@@ -71,7 +71,7 @@ pub fn render_plan(p: &PlanView) -> String {
     if p.wrapped {
         let _ = writeln!(
             out,
-            "         (one script string, wrapped as bash -c; rex runs commands without a shell)"
+            "         (one script string, wrapped as bash -c; rex does not parse shell syntax)"
         );
     }
     let _ = writeln!(
@@ -93,7 +93,7 @@ pub fn render_plan(p: &PlanView) -> String {
     for hit in p.secret_hits {
         let _ = writeln!(
             out,
-            "WARNING: {hit}. Arguments are visible in `ps` on the host and are saved in run records."
+            "WARNING: {hit}. Arguments are visible in `ps` on the host. Run records save flagged ones as <redacted>."
         );
     }
     let run = p

@@ -23,7 +23,8 @@ Known limits:
 - One command per run. No stdin, file transfer, retries or per-host arguments. Each host runs the command once.
 - Output is what the terminal block shows, with stdout and stderr merged. Full-screen programs show only their current screen. Rex drops the oldest scrollback lines on very long output, so `fleet` keeps the tail and flags `truncated`. Redirect long output to a file in the command.
 - If `fleet` is killed with SIGKILL, the machine dies or a kill call fails, a session can be left on a host. `rex -S HOST ls` lists it and `rex -S HOST kill SESSION` removes it. `fleet` labels its sessions `fleet-<random>`.
-- If `rex new` fails or times out on our side, the server may still have created a session. `fleet` looks for it by label and kills it. If that fails, the summary prints a WARNING with the manual commands. A session that appears after that look is not covered.
+- If `rex new` fails or times out on our side, the server may still have created a session. `fleet` looks for it by label and kills it. If that fails, or `FLEET_SESSION_LABEL` is set (another session may share that label), the summary prints a WARNING with the manual commands. A session that appears after that look is not covered.
+- If the host user's login shell startup files print something, it appears at the top of the captured output.
 - The command's arguments are visible in `ps` on the host and are saved in the run records (cut to 2000 bytes).
 - Concurrency is per `fleet` run. Two runs can hit the same host. Server session and block caps are reported as `error_kind: cap` and not retried.
 - The host list is whatever the local Rex lists.
@@ -45,7 +46,7 @@ Still untested against real remote hosts:
 - Rex version pairs beyond the trial above and the local `1.0.1` (API 31) tests.
 - A cold install on a machine with no Rust toolchain and no build cache, and its timing.
 
-Tested by running it: unit tests for classification, parsing, selection, sanitising, records and the safety rules. End-to-end runs against the real `rex` CLI and throwaway local servers (only the host list and reachability check come from fixtures) for success, a failing command, exit 1 versus timeout, cancel (SIGINT, SIGTERM, SIGHUP, double SIGINT, queued hosts), orphan recovery after a hung or truncated `new`, hostile ids, label collisions, unreachable and garbage-check simulation, a dead address, server caps, `--keep-panes`, duplicate session labels, ANSI, wrapped and huge output, empty and unsafe input, and `--dry`.
+Tested by running it: unit tests for classification, parsing, selection, sanitising, records and the safety rules. End-to-end runs against the real `rex` CLI and throwaway local servers (the failure cases take the host list and reachability check from fixtures; `tests/e2e_rex.py` uses a real private host registry) for success, a failing command, exit 1 versus timeout, cancel (SIGINT, SIGTERM, SIGHUP, double SIGINT, queued hosts), orphan recovery after a hung or truncated `new`, hostile ids, label collisions, unreachable and garbage-check simulation, a dead address, server caps, `--keep-panes`, duplicate session labels, ANSI, wrapped and huge output, empty and unsafe input, and `--dry`.
 
 ### Manual one-host trial
 

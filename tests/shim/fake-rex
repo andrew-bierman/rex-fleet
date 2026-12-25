@@ -87,11 +87,14 @@ if [ -n "$host" ]; then
     echo "shim: connection reset by peer" >&2
     exit 1
   fi
-  if [ "$sub" = kill ] && [ -n "${FLEET_SHIM_KILL_FAIL_ONCE:-}" ] \
-    && mkdir "$FLEET_SHIM_ROOT/kill-failed-once" 2>/dev/null; then
-    # The first kill of the run fails without reaching the server; later ones go through.
-    echo "shim: kill failed" >&2
-    exit 1
+  if [ "$sub" = kill ] && [ -n "${FLEET_SHIM_KILL_FAIL_TIMES:-}" ]; then
+    # The first N kills of the run fail without reaching the server.
+    for n in $(seq "$FLEET_SHIM_KILL_FAIL_TIMES"); do
+      if mkdir "$FLEET_SHIM_ROOT/kill-failed-$n" 2>/dev/null; then
+        echo "shim: kill failed" >&2
+        exit 1
+      fi
+    done
   fi
   if [ "$sub" = kill ]; then
     "$real" -S "$sock" --autostart=false "${pre[@]}" "$@"

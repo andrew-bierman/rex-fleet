@@ -34,6 +34,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import socket
 import sys
 
@@ -60,6 +61,13 @@ def apply_config():
     active.write_text(json.dumps(rows))
 
 
+def crash(point):
+    # Stand in for SIGKILL or power loss: the installer gets no chance to roll back.
+    if os.getenv("GROK_FIXTURE_CRASH") == point:
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(1)
+
+
 def injected(mode):
     return os.getenv("GROK_FIXTURE_FAILURE") == mode and "replacement.invalid" in config.read_text()
 
@@ -71,11 +79,13 @@ if "version" in args:
 elif "check" in args:
     response = dict(exists=True, diagnostics=["warning"] if os.getenv("GROK_FIXTURE_CHECK_WARNING") else [])
 elif "start" in args:
+    crash("before-start")
     assert "--tailscale=false" in args and args[args.index("--config") + 1] == str(config)
     sock.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(sock))
     apply_config()
+    crash("after-start")
     response = dict(started=True)
 elif "status" in args:
     if not active.exists():
@@ -85,6 +95,7 @@ elif "status" in args:
                     tailscale=dict(state="disabled"), listeners=[listener])
 elif "reload" in args:
     apply_config()
+    crash("after-reload")
     if injected("reload"):
         sys.exit(1)
     response = dict(diagnostics=[])
@@ -204,6 +215,41 @@ old, new = (json.loads(Path(file).read_text())[0]["host"] for file in sys.argv[1
 assert old["id"] == new["id"] and old["endpoints"] != new["endpoints"]
 IDS
 
+# A killed installer leaves no trap to run, so the next run must undo its half-done work.
+crashed() {
+  if GROK_FIXTURE_CRASH="$1" install "${@:2}" >/dev/null 2>&1; then fail "crash at $1 was not injected"; fi
+  [[ -e "$prefix/install-journal.json" ]] || fail "crash at $1 left no journal"
+}
+recovered() {
+  [[ ! -e "$prefix/install-journal.json" ]] || fail "journal left after recovery"
+  [[ -z "$(find "$prefix" -maxdepth 1 -name '.install-*')" ]] || fail "stage directory left after recovery"
+}
+for point in before-start after-start; do
+  prefix="$HOME/killed-$point"
+  crashed "$point" --binary "$fixture" --host Pilot "$old_endpoint"
+  # A different endpoint: the retry must not depend on repeating the same request.
+  install --binary "$fixture" --host Pilot "$new_endpoint" >/dev/null || fail "no retry after a crash $point"
+  cmp "$fixture" "$prefix/bin/rex"
+  recovered
+done
+prefix="$HOME/killed-upgrade"
+install --binary "$fixture" --host Pilot "$old_endpoint" >/dev/null
+cp "$prefix/config/init.lua" "$scratch/before-crash.lua"
+crashed after-reload --binary "$next_fixture" --host Pilot "$new_endpoint"
+cmp -s "$next_fixture" "$prefix/bin/rex" || fail "the crash came before the upgrade was published"
+install --binary "$fixture" --host Pilot "$old_endpoint" >/dev/null || fail "no retry after a crashed upgrade"
+cmp "$fixture" "$prefix/bin/rex"
+cmp "$scratch/before-crash.lua" "$prefix/config/init.lua"
+grep -q pilot.invalid "$prefix/run/active.json" || fail "the server kept the crashed upgrade's hosts"
+recovered
+# Recovery never touches a file that differs from what the dead install published.
+prefix="$HOME/killed-edited"
+crashed before-start --binary "$fixture" --host Pilot "$old_endpoint"
+printf '%s\n' 'operator config' > "$prefix/config/init.lua"
+reject 'unmanaged or incomplete' --binary "$fixture" --host Pilot "$old_endpoint"
+grep -qx 'operator config' "$prefix/config/init.lua"
+prefix="$HOME/rex"
+
 cp "$prefix/run/active.json" "$scratch/expected-registry.json"
 rm "$prefix/run/active.json"
 python3 - "$root" "$prefix" "$next_fixture" "$new_endpoint" <<'SOCKETS'
@@ -242,7 +288,9 @@ install --binary "$next_fixture" --host Pilot "$new_endpoint" >/dev/null
 cmp "$scratch/expected-registry.json" "$prefix/run/active.json"
 cmp "$scratch/backup.tar" "$prefix/previous.tar"
 
-if [[ -n "$real_rex" ]]; then
+if [[ -z "$real_rex" ]]; then
+  echo "install-grok-rex test: SKIPPED the real-Rex case (set GROK_REX_REAL_BINARY to an absolute path)" >&2
+else
   export GROK_REX_REAL_BINARY="$real_rex" GROK_REX_REAL_REJECT_MARKER="$scratch/real-rejected"
   prefix="$real_prefix" install --binary "$real_rex" --host Pilot "$old_endpoint" >/dev/null
   real() {

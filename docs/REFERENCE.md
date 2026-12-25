@@ -70,7 +70,7 @@ Long output: redirect it to a file on the host and read the file later.
 fleet run --yes -- bash -c 'journalctl -u tailscaled --since -1h > ~/ts.log; wc -l ~/ts.log'
 ```
 
-Do not put secrets on the command line. Arguments are visible in `ps` on the host and are saved in the run records. A command that looks like it carries a secret is flagged by `--dry` and refused on a real run unless you pass `--allow-secret-args`. Even then the flagged arguments are written as `<redacted>` in the records.
+Do not put secrets on the command line. Arguments are visible in `ps` on the host, and those not recognised as secrets are saved in the run records. A command that looks like it carries a secret is flagged by `--dry` and refused on a real run unless you pass `--allow-secret-args`. Even then the flagged arguments are written as `<redacted>` in the records.
 
 ### Exit codes
 
@@ -81,7 +81,7 @@ Do not put secrets on the command line. Arguments are visible in `ps` on the hos
 | 2 | At least one host was `unreachable`, `timeout` or `skipped` (a selected host that never ran is not success). Wins over 1. |
 | 64 | Usage error or safety refusal: empty command, no `--yes` without a terminal, a selector matching nothing, no hosts, every host skipped. Nothing ran. |
 | 70 | Internal error, for example `rex` could not be started or its host list was not understood. |
-| 130 | Interrupted by SIGINT, SIGTERM or SIGHUP (a closed terminal or a dropped SSH connection). Sessions were killed and a `run_finish` record says `interrupted`. |
+| 130 | Interrupted by SIGINT, SIGTERM or SIGHUP (a closed terminal or a dropped SSH connection). Sessions were killed and a `run_finish` record says `interrupted`. After a second signal fleet starts the kills, names any session it may leave behind and exits without a `run_finish` record. |
 
 Clap's own usage errors are mapped to 64 too, so 2 always means "a selected host was unreachable, timed out or was skipped".
 
@@ -93,6 +93,6 @@ There is no config file. Environment variables:
 | --- | --- | --- |
 | `FLEET_REX_BIN` | `rex` | The rex binary to call. The tests point it at a shim. |
 | `REX_FLEET_DIR` | `~/.local/state/rex-fleet/` | State directory for run records and captured output. |
-| `FLEET_SESSION_LABEL` | `fleet-<random>` | Label given to the sessions fleet creates. |
+| `FLEET_SESSION_LABEL` | `fleet-<random>` | Label given to the sessions fleet creates. With an override, fleet cannot tell its own sessions from others by label, so after a `rex new` that did not return cleanly it prints a warning instead of killing a leftover session. |
 
 Each real run appends JSON lines to `$REX_FLEET_DIR/runs/YYYY-MM-DD.jsonl` and saves each host's output under `$REX_FLEET_DIR/out/<run_id>/`. Directories are mode 0700 and files 0600; `runs/`, `out/` and a day file left looser by a restore or copy are tightened the next time they are used. The mode of the state directory itself is left as found. A dry run writes nothing. Fields and the mapping to [rex-ledger](https://github.com/andrew-bierman/rex-ledger) records are in [DESIGN.md](DESIGN.md#records).

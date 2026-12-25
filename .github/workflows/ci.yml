@@ -30,14 +30,10 @@ jobs:
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         id: unit
         run: cargo test --locked --lib --bins --test cli --test docs --test safety
-      - name: Installer test
-        run: |
-          bash tests/install.sh
-          bash tests/install-grok-rex.sh
       - name: Install verified Rex 1.0.1 (API 31)
         run: |
           cd "$RUNNER_TEMP"
@@ -46,14 +42,29 @@ jobs:
           mkdir rex-bin
           tar -xzf rex.tar.gz -C rex-bin rex
           echo "$RUNNER_TEMP/rex-bin" >> "$GITHUB_PATH"
+      - name: Installer tests
+        run: |
+          bash tests/install.sh
+          GROK_REX_REAL_BINARY="$RUNNER_TEMP/rex-bin/rex" bash tests/install-grok-rex.sh
       - name: Exercise isolated Rex commands
         id: e2e
         timeout-minutes: 8
         run: scripts/e2e
 
+  lua:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install luacheck and LuaJIT
+        run: sudo apt-get update && sudo apt-get install -y lua-check luajit
+      - run: luacheck lua tests/lua
+      - name: Lua unit tests
+        run: luajit tests/lua/setup_test.lua "$(mktemp -d "$RUNNER_TEMP/lua.XXXXXX")"
+
   factory-proof:
     if: always()
-    needs: check
+    needs: [check, lua]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}
@@ -63,4 +74,5 @@ jobs:
           RESULT: ${{ needs.check.result }}
           UNIT: ${{ needs.check.outputs.unit }}
           E2E: ${{ needs.check.outputs.e2e }}
-        run: test "$RESULT/$UNIT/$E2E" = success/success/success
+          LUA: ${{ needs.lua.result }}
+        run: test "$RESULT/$UNIT/$E2E/$LUA" = success/success/success/success

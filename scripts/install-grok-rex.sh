@@ -157,8 +157,8 @@ def run(command, step, json_output=False, timeout=30):
         raise InstallError(f"{step} failed") from None
 
 
-def cli(binary, step, *options):
-    return run([binary, "--color", "never", "--autostart=false", "--timeout", "5s", *options],
+def cli(binary, step, *options, limit="5s"):
+    return run([binary, "--color", "never", "--autostart=false", "--timeout", limit, *options],
                step, json_output=True)
 
 
@@ -213,6 +213,37 @@ def reload_config(binary, endpoint):
     clean_diagnostics(report, "local Rex config reload")
 
 
+def recover_interrupted(prefix, journal, files):
+    """Undo an install that was killed (SIGKILL, power loss) while it was replacing files.
+
+    The journal names the stage directory holding the original inodes, and the hash of each
+    file being published. Only files that match those hashes are touched. Returns True when
+    there was something to undo, so a running server must be brought back in line too.
+    """
+    undone = False
+    if regular_owned(journal):
+        entry = json.loads(journal.read_text())
+        stage, published = prefix / entry["stage"], entry["published"]
+        require(re.fullmatch(r"\.install-[A-Za-z0-9_]+", entry["stage"]), "invalid install journal")
+        manifest = files["installed.json"]
+        # The manifest is published last: once it is in place the install was complete.
+        if not (manifest.exists() and digest(manifest) == published["installed.json"]):
+            undone = True
+            for name, destination in files.items():
+                original = stage / ("old-" + name)
+                if original.exists():
+                    original.replace(destination)
+                elif destination.exists() and digest(destination) == published.get(name) \
+                        and name not in entry["existing"]:
+                    destination.unlink()
+    # The install lock is held, so any stage directory belongs to a dead installer.
+    for stale in prefix.glob(".install-*"):
+        if stale.is_dir() and not stale.is_symlink() and stale.stat().st_uid == os.getuid():
+            shutil.rmtree(stale)
+    # The journal goes last, and only its absence says that recovery finished.
+    return undone
+
+
 def install(args, prefix, rows, target_platform):
     bin_dir = prefix / "bin"
     conf_dir = prefix / "config"
@@ -231,6 +262,10 @@ def install(args, prefix, rows, target_platform):
                       XDG_CONFIG_HOME=str(conf_dir), XDG_STATE_HOME=str(state_dir))
     for name in ("REX_SERVER", "REX_SESSION", "REX_CLIENT", "REX_BLOCK"):
         os.environ.pop(name, None)
+
+    files = {"rex": binary, "init.lua": config, "installed.json": manifest}
+    journal = prefix / "install-journal.json"
+    recovered = recover_interrupted(prefix, journal, files)
 
     old = None
     existing = [regular_owned(path) for path in (binary, config, manifest)]
@@ -270,6 +305,15 @@ def install(args, prefix, rows, target_platform):
         require(report.get("exists") is True, "Rex did not load the staged config")
 
         running = socket_present(sock) and server_status(candidate, endpoint, recover_socket=sock)
+        if running and recovered:
+            # The dead install may have loaded its own config into this server.
+            if old:
+                reload_config(candidate, endpoint)
+            else:
+                run([candidate, "--autostart=false", "--timeout", "5s", "-S", endpoint,
+                     "server", "stop"], "stop Rex left by an interrupted install")
+                running = False
+        journal.unlink(missing_ok=True)
         if running:
             verify_registry(candidate, endpoint, old["hosts"] if old else [])
         new = dict(version=args.version, binary_sha256=binary_hash,
@@ -290,6 +334,15 @@ def install(args, prefix, rows, target_platform):
             changed.append((destination, original))
             replacement.replace(destination)
 
+        staged_manifest = stage / "installed.json"
+        staged_manifest.write_text(json.dumps(new, indent=2) + "\n")
+        staged_journal = stage / "journal.json"
+        staged_journal.write_text(json.dumps(dict(
+            stage=stage.name, existing=[name for name, path in files.items() if path.exists()],
+            published={"rex": binary_hash, "init.lua": new["config_sha256"],
+                       "installed.json": digest(staged_manifest)})))
+        staged_journal.replace(journal)
+
         try:
             if not old or old["binary_sha256"] != binary_hash:
                 staged_binary = stage / "publish-rex"
@@ -300,9 +353,10 @@ def install(args, prefix, rows, target_platform):
             if not running:
                 # The pinned start command handles cleanup of any stale socket.
                 started = True
+                # A start took up to 4.9s on a busy machine, so the usual 5s is too tight.
                 info = cli(binary, "socket-only Rex start", "-S", endpoint, "server", "start",
                            "--config", config, "--state-dir", state_dir, "--tailscale=false",
-                           "--json")
+                           "--json", limit="25s")
                 started = info.get("started") is True
                 require(socket_present(sock), "Rex did not create the private Unix socket")
                 server_status(binary, endpoint)
@@ -319,9 +373,8 @@ def install(args, prefix, rows, target_platform):
                             original = next((saved for dest, saved in changed if dest == path), path)
                             archive.add(original, arcname=str(path.relative_to(prefix)))
                     publish(previous, backup)
-                staged_manifest = stage / "installed.json"
-                staged_manifest.write_text(json.dumps(new, indent=2) + "\n")
                 publish(staged_manifest, manifest)
+            journal.unlink()
         except BaseException:
             restored = True
             if started:
@@ -347,6 +400,7 @@ def install(args, prefix, rows, target_platform):
                 except InstallError:
                     restored = False
             require(restored, "install failed and rollback could not be verified")
+            journal.unlink(missing_ok=True)
             raise
 
 
