@@ -114,8 +114,10 @@ pub fn truncate_cmd(argv: &[String], budget: usize) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut used = 0usize;
     for arg in argv {
-        if used + arg.len() <= budget {
-            used += arg.len();
+        // An empty argument takes room in the record too, so it is not free.
+        let cost = arg.len().max(1);
+        if used + cost <= budget {
+            used += cost;
             out.push(arg.clone());
             continue;
         }
@@ -148,9 +150,11 @@ pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
                 .iter()
                 .filter_map(|a| a.as_str().map(String::from))
                 .collect();
-            let (cut, _) = truncate_cmd(&argv, budget);
-            value["cmd"] = serde_json::json!(cut);
-            value["cmd_trunc"] = Value::Bool(true);
+            let (cmd, cut) = truncate_cmd(&argv, budget);
+            if cut {
+                value["cmd"] = serde_json::json!(cmd);
+                value["cmd_trunc"] = Value::Bool(true);
+            }
         }
         if let Some(Value::String(e)) = value.get("error").cloned() {
             value["error"] = Value::String(crate::sanitize::truncate_chars(&e, budget.min(300)));
@@ -217,6 +221,35 @@ mod tests {
         assert!(line.len() <= 4095, "{}", line.len());
         assert_eq!(v["kind"], "run_start");
         assert_eq!(v["hosts_selected_trunc"], true);
+    }
+
+    #[test]
+    fn a_long_host_list_does_not_mark_a_whole_command_as_cut() {
+        let hosts: Vec<String> = (0..500).map(|i| format!("host-number-{i}")).collect();
+        let mut v = run_start(vec!["uptime".into()], hosts);
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert_eq!(v["hosts_selected_trunc"], true);
+        assert_eq!(v["cmd"], serde_json::json!(["uptime"]));
+        assert_eq!(v["cmd_trunc"], false);
+    }
+
+    #[test]
+    fn a_command_cut_before_the_record_was_shrunk_stays_marked() {
+        let hosts: Vec<String> = (0..500).map(|i| format!("host-number-{i}")).collect();
+        let mut v = run_start(vec!["uptime".into()], hosts);
+        v["cmd_trunc"] = Value::Bool(true);
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert_eq!(v["cmd_trunc"], true);
+    }
+
+    #[test]
+    fn thousands_of_empty_arguments_still_fit_in_a_line() {
+        let mut cmd = vec!["true".to_string()];
+        cmd.resize(5000, String::new());
+        let mut v = run_start(cmd, vec!["a".into()]);
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert_eq!(v["cmd_trunc"], true);
+        assert_eq!(v["cmd"][0], "true");
     }
 
     #[test]

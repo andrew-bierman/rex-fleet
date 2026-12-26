@@ -163,7 +163,7 @@ async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, expired: bool, res:
     };
     let mut failed = false;
     for id in found.into_iter().filter(|id| !ctx.registry.is_known(id)) {
-        match kill_session(ctx, host, &id).await {
+        match kill_with_retry(ctx, host, &id).await {
             Ok(()) => res.orphans_killed.push(id),
             Err(_) => failed = true,
         }
@@ -228,7 +228,7 @@ async fn run_host_inner(ctx: &Ctx, host: &str, label: &str) -> HostResult {
         res.duration_ms = elapsed();
         let kill = kill_with_retry(ctx, host, &session.session_id).await;
         settle_kill(&mut res, kill);
-        return res.with_error(ErrorKind::Protocol, "rex new returned no block id");
+        return res.with_error(ErrorKind::Protocol, "rex new returned no usable block id");
     };
     res.block = Some(block.clone());
     if ctx.cancel.is_cancelled() {

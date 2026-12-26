@@ -25,6 +25,11 @@ USAGE
   local REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-fleet}"
   local SRC_DIR="${SRC_DIR:-$HOME/.local/share/rex-fleet-src}"
   local PREFIX="${PREFIX:-$HOME/.local}"
+  # `cd` looks a relative path up in CDPATH, which could build some other directory.
+  case "$SRC_DIR" in
+    /*) ;;
+    *) SRC_DIR="$PWD/$SRC_DIR" ;;
+  esac
   # The build runs from SRC_DIR, so a relative PREFIX must be anchored here first.
   case "$PREFIX" in
     /*) ;;
