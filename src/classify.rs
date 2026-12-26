@@ -23,7 +23,12 @@ pub fn classify(stdout: &str, stderr: &str, code: Option<i32>) -> Outcome {
     if stderr.contains("wait timed out") {
         return Outcome::Timeout;
     }
-    if stderr.contains("block") && stderr.contains("closed") {
+    // Rex names the block by id (`block block:01a2... closed`); a bare "block" could be part of a
+    // host label or any other word in a connection error.
+    if stderr
+        .split_once("block:")
+        .is_some_and(|(_, rest)| rest.contains("closed"))
+    {
         return Outcome::Closed;
     }
     // Exit 3 is "not found": the block or its session was gone before the wait began.
@@ -150,6 +155,16 @@ mod tests {
     fn wait_timeout_has_no_json() {
         let err = "Error: wait timed out after 2s: context deadline exceeded";
         assert_eq!(classify("", err, Some(1)), Outcome::Timeout);
+    }
+
+    #[test]
+    fn a_host_label_with_block_in_it_does_not_make_a_lost_connection_a_closed_block() {
+        let lost = "Error: host \"blockchain-1\" could not be reached:\n  connection closed\n";
+        assert!(
+            matches!(classify("", lost, Some(4)), Outcome::Transport(m) if m.contains("blockchain-1"))
+        );
+        let io = "Error: reading block output: connection closed by peer";
+        assert!(matches!(classify("", io, Some(1)), Outcome::Transport(_)));
     }
 
     #[test]
