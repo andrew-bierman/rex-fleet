@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use crate::sanitize::valid_label;
 
@@ -200,16 +200,17 @@ impl RexClient {
             // cleanup can still run `rex kill`.
             .process_group(0)
             .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("could not start {}", self.bin.display()))?;
-        let stdout = child.stdout.take().context("no stdout pipe")?;
-        let stderr = child.stderr.take().context("no stderr pipe")?;
+        let mut group = Group(
+            cmd.spawn()
+                .with_context(|| format!("could not start {}", self.bin.display()))?,
+        );
+        let stdout = group.0.stdout.take().context("no stdout pipe")?;
+        let stderr = group.0.stderr.take().context("no stderr pipe")?;
         let work = async {
             let (out, err, status) = tokio::join!(
                 read_tail(stdout, stdout_cap),
                 read_tail(stderr, 64 * 1024),
-                child.wait()
+                group.0.wait()
             );
             (out, err, status)
         };
@@ -228,7 +229,8 @@ impl RexClient {
                 })
             }
             Err(_) => {
-                let _ = child.kill().await;
+                group.kill();
+                let _ = group.0.kill().await;
                 Ok(Output {
                     guard_expired: true,
                     ..Output::default()
@@ -357,6 +359,27 @@ impl RexClient {
     pub async fn sessions(&self, host: &str) -> Result<Output> {
         self.call(Some(host), self.call_timeout, strings(&["ls", "--json"]))
             .await
+    }
+}
+
+/// A child that leads its own process group. Killing only the child would leave behind what it
+/// started, such as the real `rex` under a wrapper script, so the whole group goes: at the
+/// guard, and when the call is dropped before the child has exited.
+struct Group(Child);
+
+impl Group {
+    fn kill(&self) {
+        // `id` is `None` once the child is reaped, when the number may belong to someone else.
+        if let Some(pid) = self.0.id().and_then(|id| i32::try_from(id).ok()) {
+            // SAFETY: a plain killpg(2) of the group `process_group(0)` made for this child.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -610,5 +633,73 @@ mod tests {
         assert_eq!(out.stdout.len(), 4096);
         assert_eq!(out.stdout_total, 3_000_000);
         assert!(out.truncated());
+    }
+
+    /// A stand-in for a `rex` that is a wrapper script: the real work is in its child. The
+    /// script writes that child's pid to `file`.
+    fn wrapper(file: &std::path::Path) -> Vec<String> {
+        let script = r#"sleep 30 & echo $! > "$0.part"; mv "$0.part" "$0"; wait"#;
+        vec!["-c".into(), script.into(), file.display().to_string()]
+    }
+
+    fn scratch() -> tempfile::TempDir {
+        let root = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/rex-fleet/tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::Builder::new()
+            .prefix("rex-")
+            .tempdir_in(root)
+            .unwrap()
+    }
+
+    /// Whether the process is gone (or a zombie nobody has reaped yet) within two seconds. One
+    /// that is still running is killed, so a failing test leaves nothing behind.
+    async fn ends(pid: i32) -> bool {
+        for _ in 0..100 {
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // SAFETY: a plain kill(2) of the process this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        false
+    }
+
+    #[tokio::test]
+    async fn the_guard_also_kills_what_a_wrapper_started() {
+        let dir = scratch();
+        let file = dir.path().join("pid");
+        let rex = RexClient::new(PathBuf::from("sh"), Duration::from_secs(1));
+        let out = rex
+            .exec(wrapper(&file), 1024, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(out.guard_expired);
+        let pid = std::fs::read_to_string(&file).unwrap();
+        assert!(ends(pid.trim().parse().unwrap()).await);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_also_kills_what_a_wrapper_started() {
+        let dir = scratch();
+        let file = dir.path().join("pid");
+        let rex = RexClient::new(PathBuf::from("sh"), Duration::from_secs(1));
+        // Dropped once the child runs, as an interrupted `wait` is.
+        let started = async {
+            while !file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = rex.exec(wrapper(&file), 1024, Duration::from_secs(20)) => panic!("not cancelled"),
+            () = started => {}
+        }
+        let pid = std::fs::read_to_string(&file).unwrap();
+        assert!(ends(pid.trim().parse().unwrap()).await);
     }
 }

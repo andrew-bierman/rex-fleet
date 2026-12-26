@@ -62,17 +62,24 @@ fn clean(s: &str, keep_layout: bool) -> String {
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
             // Bidirectional controls can make a line read differently than it is; zero-width
-            // and tag characters hide text (so do the soft hyphen and invisible operators); U+2028/2029 break a line without a newline.
+            // and tag characters hide text (so do the soft hyphen, invisible operators, blank
+            // Hangul and Khmer fillers and other format controls); U+2028/2029 break a line without a newline.
             '\u{00ad}'
             | '\u{034f}'
             | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
             | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}' => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
@@ -252,5 +259,41 @@ mod tests {
         assert_eq!(truncate_chars("abcdef", 6), "abcdef");
         assert_eq!(truncate_chars("abcdefg", 6), "abc...");
         assert_eq!(truncate_chars("ééééééé", 5), "éé...");
+    }
+
+    #[test]
+    fn blank_fillers_and_deprecated_format_characters_are_escaped() {
+        for c in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{2065}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+        ] {
+            assert_eq!(
+                clean_line(&format!("a{c}b")),
+                format!("a\\u{{{:04x}}}b", c as u32)
+            );
+        }
+        for plain in [
+            "\u{1100}\u{1161}",
+            "\u{2070}",
+            "\u{3163}\u{3165}",
+            "\u{fffd}",
+            "❤\u{fe0f}",
+        ] {
+            assert_eq!(clean_text(plain), plain);
+        }
     }
 }
