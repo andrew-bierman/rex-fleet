@@ -156,8 +156,14 @@ fn is_secret_flag_assignment(word: &str) -> bool {
     })
 }
 
+// curl's `-u` in a cluster of switches that take no value (`-su`, `-sSLu`), alone or with the
+// `user:password` attached. A letter that takes a value would make the rest that value.
+static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:-[#046BfgIikLMNnpqRSsv]*[uU]|--(?:proxy-)?user=)(.*)$").expect("static regex")
+});
+
 /// Whether `words[i]` is a password by its place in a well-known command: `curl -u user:PW`,
-/// `sshpass -p PW`, `mysql -pPW`, `aws configure set aws_secret_access_key PW`.
+/// `sshpass -p PW`, `mysql -pPW`, `docker login -p PW`, `aws configure set aws_secret_access_key PW`.
 fn is_password_operand(words: &[String], i: usize) -> bool {
     let word = &words[i];
     // Only the command this word belongs to, not one before it in the same script.
@@ -175,9 +181,19 @@ fn is_password_operand(words: &[String], i: usize) -> bool {
             .any(|w| names.contains(&w.rsplit('/').next().unwrap_or(w)))
     };
     let literal = |v: &str| !v.is_empty() && !is_shell_expansion(v);
-    let user_password = matches!(prev.as_str(), "-u" | "--user" | "-U" | "--proxy-user")
-        && runs(&["curl"])
-        && word.split_once(':').is_some_and(|(_, pw)| literal(pw));
+    let has_password = |value: &str| value.split_once(':').is_some_and(|(_, pw)| literal(pw));
+    let separate_value = prev == "--user"
+        || prev == "--proxy-user"
+        || CURL_USER.captures(prev).is_some_and(|c| c[1].is_empty());
+    // `-uuser:password` and `--user=user:password` carry it in the same word.
+    let attached_value = CURL_USER
+        .captures(word)
+        .is_some_and(|c| has_password(&c[1]));
+    let user_password = (separate_value && has_password(word) || attached_value) && runs(&["curl"]);
+    // `docker login -p PW`; `docker run -p 8080:80` publishes a port.
+    let login = runs(&["docker", "podman", "nerdctl", "buildah"])
+        && before.iter().any(|w| w == "login")
+        && ((prev == "-p" && literal(word)) || word.strip_prefix("-p").is_some_and(literal));
     let attached = word.strip_prefix("-p").is_some_and(literal)
         && (runs(&["mysql", "mysqldump", "mysqladmin", "mariadb"])
             || prev.rsplit('/').next() == Some("sshpass"));
@@ -187,7 +203,7 @@ fn is_password_operand(words: &[String], i: usize) -> bool {
         && literal(word);
     let aws =
         matches!(prev.as_str(), "aws_secret_access_key" | "aws_session_token") && literal(word);
-    user_password || attached || separate || aws
+    user_password || login || attached || separate || aws
 }
 
 fn has_secret_assignment(arg: &str) -> bool {
@@ -480,6 +496,41 @@ mod tests {
         ] {
             assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
             assert!(!redact(&bad).join(" ").contains("hunter2"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clustered_and_attached_curl_passwords_and_registry_logins_are_flagged() {
+        for bad in [
+            v(&["curl", "-su", "admin:hunter2", "https://x"]),
+            v(&["curl", "-fsSLu", "admin:hunter2", "https://x"]),
+            v(&["curl", "-uadmin:hunter2", "https://x"]),
+            v(&["curl", "-suadmin:hunter2", "https://x"]),
+            v(&["curl", "--user=admin:hunter2", "https://x"]),
+            v(&["curl", "--proxy-user=admin:hunter2", "https://x"]),
+            v(&["docker", "login", "-u", "me", "-p", "hunter2", "r.io"]),
+            v(&["podman", "login", "-phunter2", "r.io"]),
+            v(&["bash", "-c", "curl -su admin:hunter2 https://x"]),
+            v(&["bash", "-c", "docker login -u me -p hunter2"]),
+        ] {
+            assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
+            assert!(!redact(&bad).join(" ").contains("hunter2"), "{bad:?}");
+        }
+        for ok in [
+            v(&["curl", "-su", "admin", "https://x"]),
+            v(&["curl", "-Auser:agent", "https://x"]),
+            v(&["curl", "--user=me:$PW", "https://x"]),
+            v(&["curl", "-ume:$PW", "https://x"]),
+            v(&["docker", "run", "-p", "8080:80", "nginx"]),
+            v(&["docker", "login", "-u", "me", "--password-stdin"]),
+            v(&["bash", "-c", "docker login -u me -p \"$PW\""]),
+            v(&["bash", "-c", "docker login r.io; docker run -p 80:80 x"]),
+        ] {
+            assert!(
+                secret_hits(&ok).is_empty(),
+                "{ok:?}: {:?}",
+                secret_hits(&ok)
+            );
         }
     }
 
