@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use serde::Serialize;
@@ -456,6 +456,13 @@ fn sighup_is_ignored() -> bool {
     }
 }
 
+/// Like `err`, but gives up after a second: a paused terminal or a full pipe can block a write
+/// for good, and that must not keep a signal from stopping the run.
+async fn err_briefly(text: String) {
+    let print = tokio::task::spawn_blocking(move || err(&text));
+    let _ = tokio::time::timeout(Duration::from_secs(1), print).await;
+}
+
 /// The first signal cancels the run and cleans up; the second stops waiting for that. Once
 /// the run is `finished` there is nothing left to clean up, so any signal just exits.
 fn watch_signals(ctx: Arc<Ctx>, finished: CancellationToken) -> Result<(), Fail> {
@@ -463,8 +470,8 @@ fn watch_signals(ctx: Arc<Ctx>, finished: CancellationToken) -> Result<(), Fail>
     tokio::spawn(async move {
         tokio::select! {
             () = signals.next() => {
-                err("fleet: interrupted; cleaning up sessions (signal again to give up waiting)\n");
                 ctx.cancel.cancel();
+                err_briefly("fleet: interrupted; cleaning up sessions (signal again to give up waiting)\n".into()).await;
             }
             () = finished.cancelled() => {}
         }
@@ -473,10 +480,14 @@ fn watch_signals(ctx: Arc<Ctx>, finished: CancellationToken) -> Result<(), Fail>
         for (session, host) in live {
             ctx.rex.spawn_kill_detached(&host, &session);
         }
-        for (host, label) in creating {
-            let warning = manual_cleanup(&host, &label, "`rex new` was still running");
-            err(&format!("fleet: WARNING: {warning}\n"));
-        }
+        let warnings: String = creating
+            .iter()
+            .map(|(host, label)| {
+                let warning = manual_cleanup(host, label, "`rex new` was still running");
+                format!("fleet: WARNING: {warning}\n")
+            })
+            .collect();
+        err_briefly(warnings).await;
         std::process::exit(130);
     });
     Ok(())

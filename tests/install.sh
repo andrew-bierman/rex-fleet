@@ -136,6 +136,11 @@ mkdir -p "$W/cwd"
 out="$(cd "$W/cwd" && HOME="$W/home" SRC_DIR="$W/src4" PREFIX=local REPO_URL="$UP3" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)"
 echo "$out" | grep -q "PREFIX=$W/cwd/local mise run install" || fail "relative PREFIX was not made absolute: $out"
 
+# A relative SRC_DIR is anchored too, so CDPATH cannot send the build to another directory.
+mkdir -p "$W/cdpath/rel-src"
+src_out="$(cd "$W/cwd" && CDPATH="$W/cdpath" HOME="$W/home" SRC_DIR=rel-src PREFIX="$W/prefix" REPO_URL="$UP3" NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)"
+echo "$src_out" | grep -q "cd $W/cwd/rel-src && mise trust" || fail "relative SRC_DIR was not made absolute: $src_out"
+
 # Builds use a stand-in mise (never the real one): it either installs a stub fleet or does nothing.
 mkdir -p "$W/fakebin"
 cat > "$W/fakebin/mise" <<'MISE'

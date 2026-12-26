@@ -91,6 +91,12 @@ if [ -n "$host" ]; then
     printf '{"session_id":"--version","initial_windows":[{"block_ids":["--help"]}]}'
     exit 0
   fi
+  if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_HOSTILE_BLOCK:-}" ]; then
+    # The session id is real, but the block id looks like a flag.
+    "$real" -S "$sock" --autostart=false "${pre[@]}" "$@" |
+      sed 's/"block:[^"]*"/"--help"/g'
+    exit 0
+  fi
   if [ "$sub" = ls ] && [ -n "${FLEET_SHIM_LS_FAIL:-}" ]; then
     echo "shim: ls failed" >&2
     exit 1

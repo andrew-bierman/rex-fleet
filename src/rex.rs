@@ -89,8 +89,8 @@ pub fn valid_block_id(id: &str) -> bool {
 }
 
 impl NewSession {
-    /// Parse `rex new --json` (l.5882). Unknown fields are ignored. Ids that do not have the
-    /// observed shape are a protocol error: they would otherwise reach later `rex` argv.
+    /// Parse `rex new --json` (l.5882). Unknown fields are ignored. A session id that does not
+    /// have the observed shape is a protocol error: it would otherwise reach later `rex` argv.
     pub fn parse(stdout: &str) -> Result<NewSession> {
         let parsed: NewSession =
             serde_json::from_str(stdout.trim()).context("rex new --json was not understood")?;
@@ -100,18 +100,16 @@ impl NewSession {
         if !valid_session_id(&parsed.session_id) {
             bail!("rex new --json returned a session id of an unexpected shape");
         }
-        if let Some(b) = parsed.block_id()
-            && !valid_block_id(b)
-        {
-            bail!("rex new --json returned a block id of an unexpected shape");
-        }
         Ok(parsed)
     }
+    /// The first block, if its id has the observed shape. A bad one does not fail `parse`: the
+    /// session is real, and its id is what it takes to kill it.
     pub fn block_id(&self) -> Option<&str> {
         self.initial_windows
             .first()
             .and_then(|w| w.block_ids.first())
             .map(String::as_str)
+            .filter(|id| valid_block_id(id))
     }
 }
 
@@ -542,7 +540,7 @@ mod tests {
         assert!(NewSession::parse(hostile).is_err());
         let hostile_block =
             r#"{"session_id":"session:1","initial_windows":[{"block_ids":["--help"]}]}"#;
-        assert!(NewSession::parse(hostile_block).is_err());
+        assert_eq!(NewSession::parse(hostile_block).unwrap().block_id(), None);
     }
 
     #[test]
