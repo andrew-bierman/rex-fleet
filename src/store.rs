@@ -208,6 +208,34 @@ mod tests {
     }
 
     #[test]
+    fn a_record_with_an_oversized_free_text_field_is_still_written() {
+        #[derive(Serialize)]
+        struct Wide {
+            #[serde(flatten)]
+            common: Common,
+            kind: &'static str,
+            user: String,
+            orphans_killed: Vec<String>,
+        }
+        let t = scratch();
+        let store = Store::open(t.path().to_path_buf()).unwrap();
+        let ts = 1_795_499_300_000;
+        let wide = Wide {
+            common: Common::new(ts, "RUN", "machine"),
+            kind: "host_event",
+            user: "u".repeat(20_000),
+            orphans_killed: (0..300).map(|i| format!("session:{i:040}")).collect(),
+        };
+        store.append(ts, &wide).unwrap();
+        let text = fs::read_to_string(store.day_file(ts)).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.len() <= MAX_LINE_BYTES, "{}", text.len());
+        let v: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(v["kind"], "host_event");
+        assert_eq!(v["orphans_killed_trunc"], true);
+    }
+
+    #[test]
     fn day_files_rotate_by_local_date() {
         let t = scratch();
         let store = Store::open(t.path().to_path_buf()).unwrap();

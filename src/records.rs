@@ -134,8 +134,15 @@ pub fn truncate_cmd(argv: &[String], budget: usize) -> (Vec<String>, bool) {
     (out, false)
 }
 
-/// Shrink a record so its line fits `limit` bytes: free text first (`cmd`, then `error`),
-/// then the host list. Fails only if a record is still too big after that.
+/// Cut `text` to at most `max` bytes, on a character boundary.
+fn cap_bytes(text: &mut String, max: usize) {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max));
+    }
+}
+
+/// Shrink a record so its line fits `limit` bytes: free text first (`cmd`, then `error`, then any other
+/// long text field), then leftover orphan ids, then the host list. Fails only if a record is still too big after that.
 pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
     let size = |v: &Value| {
         serde_json::to_string(v)
@@ -159,6 +166,30 @@ pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
         if let Some(Value::String(e)) = value.get("error").cloned() {
             value["error"] = Value::String(crate::sanitize::truncate_chars(&e, budget.min(300)));
         }
+    }
+    // Free text that is not the command or the error (`user`, `rex_version`, `kill_error`, ...)
+    // comes from the environment or a remote and has no bound of its own. Cut it before
+    // giving up on the record, so one hostile or oversized field cannot lose a whole line.
+    for cap in [256, 96] {
+        if size(value) <= limit {
+            break;
+        }
+        if let Some(fields) = value.as_object_mut() {
+            for field in fields.values_mut() {
+                if let Value::String(text) = field {
+                    cap_bytes(text, cap);
+                }
+            }
+        }
+    }
+    while size(value) > limit {
+        let Some(Value::Array(ids)) = value.get_mut("orphans_killed") else {
+            break;
+        };
+        if ids.pop().is_none() {
+            break;
+        }
+        value["orphans_killed_trunc"] = Value::Bool(true);
     }
     while size(value) > limit {
         let Some(Value::Array(hosts)) = value.get_mut("hosts_selected") else {
@@ -289,5 +320,49 @@ mod tests {
         }
         assert_eq!(v["state"], "ok");
         assert!(v["output_ref"].is_null() && v["error"].is_null());
+    }
+
+    #[test]
+    fn oversized_free_text_fields_do_not_lose_the_record() {
+        // `user` comes from $USER and `rex_version` from the remote `whoami`: no bound of their own.
+        let mut v = run_start(vec!["uptime".into()], vec!["alpha".into(), "bravo".into()]);
+        v["user"] = Value::String("é".repeat(10_000));
+        v["rex_version"] = Value::String("v".repeat(10_000));
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert!(serde_json::to_string(&v).unwrap().len() <= 4095);
+        assert_eq!(v["kind"], "run_start");
+        assert!(v["user"].as_str().unwrap().starts_with("éé"));
+        // The host list is only cut as a last resort.
+        assert_eq!(v["hosts_selected"], serde_json::json!(["alpha", "bravo"]));
+        assert!(v.get("hosts_selected_trunc").is_none());
+    }
+
+    #[test]
+    fn a_host_event_with_many_orphans_still_fits_and_says_it_was_cut() {
+        let mut r = HostResult::new("alpha", State::Failed);
+        r.orphans_killed = (0..200)
+            .map(|i| format!("session:01a20c40-7a59-7cfb-bbcc-{i:012}"))
+            .collect();
+        r.kill_error = Some("é".repeat(300));
+        r.orphan_warning = Some("w".repeat(5000));
+        let mut v =
+            serde_json::to_value(HostEvent::finished(Common::new(5, "RUN", "m"), &r)).unwrap();
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert!(serde_json::to_string(&v).unwrap().len() <= 4095);
+        assert_eq!(v["kind"], "host_event");
+        assert_eq!(v["host"], "alpha");
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["orphans_killed_trunc"], true);
+        assert!(!v["orphans_killed"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_record_that_fits_has_no_trunc_marker_for_orphans() {
+        let mut r = HostResult::new("alpha", State::Failed);
+        r.orphans_killed = vec!["session:1".into()];
+        let mut v =
+            serde_json::to_value(HostEvent::finished(Common::new(5, "RUN", "m"), &r)).unwrap();
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert!(v.get("orphans_killed_trunc").is_none());
     }
 }
