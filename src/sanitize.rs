@@ -62,12 +62,15 @@ fn clean(s: &str, keep_layout: bool) -> String {
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
             // Bidirectional controls can make a line read differently than it is; zero-width
-            // and tag characters hide text; U+2028/2029 break a line without a newline.
-            '\u{061c}'
+            // and tag characters hide text (so do the soft hyphen and invisible operators); U+2028/2029 break a line without a newline.
+            '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{feff}'
             | '\u{e0000}'..='\u{e007f}' => {
@@ -225,6 +228,12 @@ mod tests {
         assert_eq!(
             clean_text("x\u{e0001}\u{e0041}\u{e007f}y"),
             "x\\u{e0001}\\u{e0041}\\u{e007f}y"
+        );
+        // Soft hyphen, invisible math operators, Mongolian vowel separator and the combining
+        // grapheme joiner draw nothing, so they can hide text the same way.
+        assert_eq!(
+            clean_line("a\u{ad}b\u{2061}\u{2064}c\u{180e}d\u{34f}e"),
+            "a\\u{00ad}b\\u{2061}\\u{2064}c\\u{180e}d\\u{034f}e"
         );
         // Ordinary non-ASCII text, including the neighbours of the escaped ranges, is kept.
         for plain in [
