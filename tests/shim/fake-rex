@@ -66,6 +66,15 @@ if [ -n "$host" ]; then
     "$real" -S "$sock" --autostart=false "${pre[@]}" "$@" >/dev/null
     exec sleep "$FLEET_SHIM_NEW_HANG"
   fi
+  if [ "$sub" = new ] && [ -n "${FLEET_SHIM_NEW_TIMEOUT:-}" ]; then
+    # Rex's own --timeout fires. With "late" the server creates the session just afterwards;
+    # with "never" it has not created one by the time fleet looks.
+    if [ "$FLEET_SHIM_NEW_TIMEOUT" = late ]; then
+      (sleep 0.2; "$real" -S "$sock" --autostart=false "${pre[@]}" "$@") >/dev/null 2>&1 &
+    fi
+    echo "Error: timed out after 1s; increase --timeout: context deadline exceeded" >&2
+    exit 4
+  fi
   if [ "$sub" = new ] && [ "$host" = "${FLEET_SHIM_NEW_FAIL_HOST:-}" ]; then
     # Creates nothing and fails, once the slow host below has its session.
     sleep 1

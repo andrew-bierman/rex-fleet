@@ -1088,6 +1088,37 @@ fn a_new_that_hangs_after_creating_the_session_is_recovered_by_label() {
 }
 
 #[test]
+fn a_new_that_rex_times_out_is_looked_for_after_a_moment() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_TIMEOUT", "late");
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let e = lab.event("alpha");
+    assert_eq!(e["orphans_killed"].as_array().unwrap().len(), 1, "{e}");
+    assert!(e["orphan_warning"].is_null(), "{e}");
+    assert!(event_sessions_on_server(&lab).is_empty(), "session leaked");
+}
+
+#[test]
+fn a_new_that_timed_out_with_no_session_yet_is_not_called_clean() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_TIMEOUT", "never");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1));
+    let e = lab.event("alpha");
+    let warning = e["orphan_warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("may still appear"), "{e}");
+    assert!(stdout.contains("WARNING: alpha"), "{stdout}");
+}
+
+#[test]
 fn a_new_with_unparsable_json_is_recovered_by_label() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);

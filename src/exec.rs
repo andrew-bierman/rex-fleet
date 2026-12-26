@@ -141,8 +141,8 @@ pub fn manual_cleanup(host: &str, label: &str, why: &str) -> String {
 /// A `FLEET_SESSION_LABEL` can match sessions fleet did not create, so then nothing is
 /// killed by label. If the host cannot be asked, a kill fails or the label is not unique,
 /// say so, with the commands to finish the job by hand.
-async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, expired: bool, res: &mut HostResult) {
-    if expired {
+async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, cut_off: bool, res: &mut HostResult) {
+    if cut_off {
         // Give a `new` that was cut off a moment to land on the server before looking.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -161,8 +161,16 @@ async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, expired: bool, res:
         res.orphan_warning = Some(manual("could not list its sessions"));
         return;
     };
+    let found: Vec<String> = found
+        .into_iter()
+        .filter(|id| !ctx.registry.is_known(id))
+        .collect();
+    // No answer in time is not a refusal: the server can still be creating the session.
+    if cut_off && found.is_empty() {
+        res.orphan_warning = Some(manual("`rex new` timed out and it may still appear"));
+    }
     let mut failed = false;
-    for id in found.into_iter().filter(|id| !ctx.registry.is_known(id)) {
+    for id in found {
         match kill_with_retry(ctx, host, &id).await {
             Ok(()) => res.orphans_killed.push(id),
             Err(_) => failed = true,
@@ -199,7 +207,9 @@ async fn run_host_inner(ctx: &Ctx, host: &str, label: &str) -> HostResult {
     if !created.success() {
         // At a server limit the create was refused, so there is nothing to look for.
         if !is_cap_error(&created.stderr) {
-            recover_orphans(ctx, host, label, created.guard_expired, &mut res).await;
+            // Rex's own `--timeout` cuts a `new` off before fleet's guard does.
+            let cut_off = created.guard_expired || created.stderr.contains("timed out");
+            recover_orphans(ctx, host, label, cut_off, &mut res).await;
         }
         res.duration_ms = elapsed();
         return if created.guard_expired {
