@@ -8,6 +8,7 @@
 use std::env;
 use std::fs;
 use std::os::unix::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -305,6 +306,16 @@ impl Lab {
             .env("REX_FLEET_DIR", self.state_dir())
             .env("FLEET_SESSION_LABEL", LABEL)
             .stdin(Stdio::null());
+        // A disposition of "ignore" survives exec. Whoever started `cargo test` (nohup, a
+        // detached job runner) may have SIGHUP ignored, and fleet then rightly ignores it too.
+        // Start every run with the default, so a test sees the same fleet in any launcher.
+        // SAFETY: signal(2) is async-signal-safe, as `pre_exec` requires.
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         c
     }
 
