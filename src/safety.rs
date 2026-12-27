@@ -257,15 +257,43 @@ fn is_long_blob(arg: &str) -> bool {
         && arg.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// `script` with a `;` after each newline that ends a command. Splitting into words drops the
+/// newline, and the next line would then read as more arguments of the command before it. A
+/// quoted or escaped newline ends nothing, and quotes in a comment quote nothing.
+fn mark_line_ends(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut quote = None;
+    let mut comment = false;
+    let mut word_start = true;
+    let mut chars = script.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        match (quote, c) {
+            (None, '\n') => {
+                out.push_str("; ");
+                comment = false;
+            }
+            _ if comment => {}
+            (None | Some('"'), '\\') => out.extend(chars.next()),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '#') if word_start => comment = true,
+            (Some(q), _) if q == c => quote = None,
+            _ => {}
+        }
+        word_start = quote.is_none() && c.is_whitespace();
+    }
+    out
+}
+
 /// What a script-like argument (one that contains whitespace) carries among its words. The
 /// whole-argument rules cannot see a flag or a token that is only one word of a script.
 fn script_carries(arg: &str) -> Option<&'static str> {
     if !arg.contains(char::is_whitespace) {
         return None;
     }
-    // Every word is shorter than `arg` (whitespace or quoting was removed), so this ends.
-    let words =
-        shlex::split(arg).unwrap_or_else(|| arg.split_whitespace().map(str::to_string).collect());
+    let script = mark_line_ends(arg);
+    let words = shlex::split(&script)
+        .unwrap_or_else(|| script.split_whitespace().map(str::to_string).collect());
     // A flag counts only with a value after it (`--with-token < file` reads the host's file).
     // Long words are not judged here: scripts are full of commit ids and long names.
     words.iter().enumerate().find_map(|(i, word)| {
@@ -277,8 +305,11 @@ fn script_carries(arg: &str) -> Option<&'static str> {
             Some("a secret-looking flag")
         } else if is_password_operand(&words, i) {
             Some("a password for a command")
-        } else {
+        } else if word.len() < arg.len() {
+            // Whitespace or quoting was removed. Only ever going shorter makes this end.
             script_carries(word)
+        } else {
+            None
         }
     })
 }
@@ -676,6 +707,30 @@ mod tests {
                 "{ok:?}: {:?}",
                 secret_hits(&ok)
             );
+        }
+    }
+
+    #[test]
+    fn a_new_line_in_a_script_ends_the_command_before_it() {
+        for ok in [
+            "docker login r.io\ndocker run -p 8080:80 nginx",
+            "curl https://x\nmytool -u 1000:1000",
+            "app login --token\nuptime",
+            "# don't log in twice\ndocker login r.io\ndocker run -p 80:80 x",
+        ] {
+            let hits = secret_hits(&v(&["bash", "-c", ok]));
+            assert!(hits.is_empty(), "{ok:?}: {hits:?}");
+        }
+        // A continued or quoted line is still the same command.
+        for bad in [
+            "docker login r.io \\\n -u me -p hunter2",
+            "uptime\ncurl \\\n  -u admin:hunter2 https://x",
+            "curl -H 'a\nb' -u admin:hunter2 https://x",
+            "curl -H \"a\\\"\nb\" -u admin:hunter2 https://x",
+            "uptime\napp --password hunter2",
+            "ssh db '\nmysql --password hunter2\n'",
+        ] {
+            assert!(!secret_hits(&v(&["bash", "-c", bad])).is_empty(), "{bad:?}");
         }
     }
 }
