@@ -37,6 +37,7 @@ import re
 import signal
 import socket
 import sys
+import time
 
 args = sys.argv[1:]
 runtime = Path(os.environ["REX_RUNTIME_DIR"])
@@ -68,6 +69,13 @@ def crash(point):
         sys.exit(1)
 
 
+def interrupt(point):
+    # A signal to the installer alone, while it waits for this call.
+    if os.getenv("GROK_FIXTURE_INTERRUPT") == point:
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(1)
+
+
 def injected(mode):
     return os.getenv("GROK_FIXTURE_FAILURE") == mode and "replacement.invalid" in config.read_text()
 
@@ -91,12 +99,16 @@ elif "start" in args:
     response = dict(started=True)
 elif "status" in args:
     if not active.exists():
+        interrupt("status")
         sys.exit(1)
     listener = dict(endpoint=endpoint, transport="unix", primary=True, admission="peer_credentials")
     response = dict(endpoint=endpoint, rex_version="1.0.1", api_revision=31, you=dict(uid=os.getuid()),
                     tailscale=dict(state="disabled"), listeners=[listener])
 elif "reload" in args:
+    if "replacement.invalid" not in config.read_text():
+        interrupt("reload")  # The rollback's reload: the second signal.
     apply_config()
+    interrupt("reload")
     crash("after-reload")
     if injected("reload"):
         sys.exit(1)
@@ -197,6 +209,9 @@ check_rollback reload 'config reload failed'
 check_rollback stale 'differs from the managed declarations'
 check_rollback warning 'unreachable or returned warnings'
 check_rollback unreached 'unreachable or returned warnings'
+# A second signal must not cut the rollback short: the server would keep the rejected hosts.
+GROK_FIXTURE_INTERRUPT=reload check_rollback none 'interrupted by signal 15'
+[[ ! -e "$prefix/install-journal.json" ]] || fail "an interrupted install did not finish its rollback"
 
 fresh="$HOME/fresh"
 prefix="$fresh" GROK_FIXTURE_FAILURE=stale reject 'differs from the managed declarations' \
@@ -297,6 +312,8 @@ path.unlink()
 with socket.socket(socket.AF_UNIX) as stale:
     stale.bind(str(path))
 SOCKETS
+# The dead socket makes the status check fail, but a signal during that check still stops setup.
+GROK_FIXTURE_INTERRUPT=status reject 'interrupted by signal 15' --binary "$next_fixture" --host Pilot "$new_endpoint"
 install --binary "$next_fixture" --host Pilot "$new_endpoint" >/dev/null
 cmp "$scratch/expected-registry.json" "$prefix/run/active.json"
 cmp "$scratch/backup.tar" "$prefix/previous.tar"

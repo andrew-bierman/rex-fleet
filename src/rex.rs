@@ -207,12 +207,11 @@ impl RexClient {
         let stdout = group.0.stdout.take().context("no stdout pipe")?;
         let stderr = group.0.stderr.take().context("no stderr pipe")?;
         let work = async {
-            let (out, err, status) = tokio::join!(
-                read_tail(stdout, stdout_cap),
-                read_tail(stderr, 64 * 1024),
-                group.0.wait()
-            );
-            (out, err, status)
+            let (out, err) =
+                tokio::join!(read_tail(stdout, stdout_cap), read_tail(stderr, 64 * 1024));
+            // Reaped only once both pipes are closed. A wrapper can exit and leave a child that
+            // holds them; until the wrapper is reaped, its group can still be killed safely.
+            (out, err, group.0.wait().await)
         };
         match tokio::time::timeout(guard, work).await {
             Ok((out, err, status)) => {
@@ -698,6 +697,45 @@ mod tests {
         tokio::select! {
             _ = rex.exec(wrapper(&file), 1024, Duration::from_secs(20)) => panic!("not cancelled"),
             () = started => {}
+        }
+        let pid = std::fs::read_to_string(&file).unwrap();
+        assert!(ends(pid.trim().parse().unwrap()).await);
+    }
+
+    /// A wrapper that exits at once and leaves a child holding its output pipes.
+    fn left_behind(file: &std::path::Path) -> Vec<String> {
+        let script = r#"sleep 30 & echo $! > "$0.part"; mv "$0.part" "$0""#;
+        vec!["-c".into(), script.into(), file.display().to_string()]
+    }
+
+    #[tokio::test]
+    async fn the_guard_kills_what_an_exited_wrapper_left_behind() {
+        let dir = scratch();
+        let file = dir.path().join("pid");
+        let rex = RexClient::new(PathBuf::from("sh"), Duration::from_secs(1));
+        let out = rex
+            .exec(left_behind(&file), 1024, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(out.guard_expired);
+        let pid = std::fs::read_to_string(&file).unwrap();
+        assert!(ends(pid.trim().parse().unwrap()).await);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_kills_what_an_exited_wrapper_left_behind() {
+        let dir = scratch();
+        let file = dir.path().join("pid");
+        let rex = RexClient::new(PathBuf::from("sh"), Duration::from_secs(1));
+        let wrapper_exited = async {
+            while !file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        tokio::select! {
+            _ = rex.exec(left_behind(&file), 1024, Duration::from_secs(20)) => panic!("not cancelled"),
+            () = wrapper_exited => {}
         }
         let pid = std::fs::read_to_string(&file).unwrap();
         assert!(ends(pid.trim().parse().unwrap()).await);
