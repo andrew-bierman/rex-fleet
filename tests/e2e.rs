@@ -1456,6 +1456,32 @@ fn sighup_does_the_same() {
     signal_cleanup_case(libc::SIGHUP, false);
 }
 
+/// Regression: an ignored SIGHUP is inherited through exec, so `sighup_does_the_same` failed
+/// (fleet hung until the harness gave up) whenever `cargo test` itself ran under `nohup` or a
+/// detached job runner. Run that test in a child test binary whose SIGHUP is ignored.
+#[test]
+fn the_sighup_test_does_not_depend_on_how_the_tests_were_launched() {
+    need_rex!();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "sighup_does_the_same", "--test-threads=1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: signal(2) is async-signal-safe. This is what nohup does before it execs.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let o = cmd.output().unwrap();
+    assert!(
+        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("1 passed"),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 #[test]
 fn a_second_signal_exits_130_and_still_leaves_no_sessions() {
     need_rex!();

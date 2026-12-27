@@ -35,35 +35,38 @@ struct RegistryInner {
 type Pairs = Vec<(String, String)>;
 
 impl Registry {
-    pub fn creating(&self, host: &str, label: &str) {
+    /// Cleanup must still work after a host task panicked while holding the lock: the data is a
+    /// set of ids that every update leaves whole, so a poisoned lock is safe to keep using.
+    fn inner(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
         self.0
             .lock()
-            .unwrap()
-            .creating
-            .insert(host.into(), label.into());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn creating(&self, host: &str, label: &str) {
+        self.inner().creating.insert(host.into(), label.into());
     }
     /// The `new` on `host` is settled: registered, recovered or warned about.
     pub fn created(&self, host: &str) {
-        self.0.lock().unwrap().creating.remove(host);
+        self.inner().creating.remove(host);
     }
     /// Live sessions as (session, host) and creates in flight as (host, label), read together
     /// so a `new` that returns right now is in one of them.
     pub fn owed(&self) -> (Pairs, Pairs) {
         let pairs =
             |m: &BTreeMap<String, String>| m.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
-        let g = self.0.lock().unwrap();
+        let g = self.inner();
         (pairs(&g.live), pairs(&g.creating))
     }
     pub fn add(&self, session: &str, host: &str) {
-        let mut g = self.0.lock().unwrap();
+        let mut g = self.inner();
         g.live.insert(session.into(), host.into());
         g.seen.insert(session.into());
     }
     pub fn remove(&self, session: &str) {
-        self.0.lock().unwrap().live.remove(session);
+        self.inner().live.remove(session);
     }
     pub fn is_known(&self, session: &str) -> bool {
-        self.0.lock().unwrap().seen.contains(session)
+        self.inner().seen.contains(session)
     }
 }
 
@@ -448,4 +451,30 @@ pub async fn fan_out(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_while_holding_the_registry_does_not_stop_cleanup_from_seeing_sessions() {
+        let reg = Registry::default();
+        reg.add("session:aa", "alpha");
+        reg.creating("bravo", "fleet-x-2");
+        let poisoner = reg.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.0.lock().unwrap();
+            panic!("host task died holding the registry");
+        })
+        .join();
+        assert!(reg.0.is_poisoned());
+        let (live, creating) = reg.owed();
+        assert_eq!(live, [("session:aa".to_string(), "alpha".to_string())]);
+        assert_eq!(creating, [("bravo".to_string(), "fleet-x-2".to_string())]);
+        reg.remove("session:aa");
+        reg.created("bravo");
+        assert!(reg.is_known("session:aa"));
+        assert_eq!(reg.owed(), (vec![], vec![]));
+    }
 }
