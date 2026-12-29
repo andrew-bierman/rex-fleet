@@ -57,14 +57,40 @@ pub fn split_selectors(raw: &str) -> Result<Vec<String>> {
     parts.push(&raw[start..]);
     let sels: Vec<String> = parts
         .into_iter()
-        .map(str::trim)
+        .map(trim_alternates)
         .filter(|s| !s.is_empty())
-        .map(String::from)
         .collect();
     if sels.is_empty() {
         bail!("--hosts is empty");
     }
     Ok(sels)
+}
+
+/// Trims a selector, and the whitespace around each alternate inside `{...}`: a label
+/// holds no whitespace, so `{a, b}` means `{a,b}` and must not quietly select `a` alone.
+fn trim_alternates(sel: &str) -> String {
+    let mut out = String::with_capacity(sel.len());
+    let mut depth = 0usize;
+    let mut skip = false;
+    for c in sel.trim().chars() {
+        match c {
+            '{' => {
+                depth += 1;
+                skip = true;
+            }
+            '}' | ',' if depth > 0 => {
+                out.truncate(out.trim_end().len());
+                if c == '}' {
+                    depth -= 1;
+                }
+                skip = c == ',';
+            }
+            c if skip && c.is_whitespace() => continue,
+            _ => skip = false,
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Hosts matching any selector (labels or globs, ignoring case as Rex does for labels),
@@ -131,7 +157,18 @@ pub fn parse_hosts_check(json: &str) -> Result<Vec<(String, Reach)>> {
     };
     let mut out = Vec::new();
     for row in rows {
-        let Some(label) = first_str(row, &["label", "host", "name"]) else {
+        // An empty label is no identity (Rex's `home` row has one), and `hosts list`
+        // wraps the row as `{"host": {"label": ...}}`, so read that shape here too.
+        let Some(label) = ["label", "host", "name"]
+            .iter()
+            .find_map(|k| row.get(k)?.as_str().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                row.get("host")?
+                    .get("label")?
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
+        else {
             continue;
         };
         out.push((label.to_string(), reach_of(row)));
@@ -163,7 +200,7 @@ fn reach_of(row: &Value) -> Reach {
         return Reach::Reachable;
     }
     let status = if !readable {
-        "unknown status"
+        "unreadable status"
     } else if statuses.iter().any(|v| says_reachable(v)) {
         if all_reachable {
             "conflicting status (reachable, but reachable=false)"
@@ -182,10 +219,6 @@ fn reach_of(row: &Value) -> Reach {
     } else {
         format!("{status}: {detail}")
     })
-}
-
-fn first_str<'a>(row: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| row.get(k)?.as_str())
 }
 
 #[cfg(test)]
@@ -208,6 +241,10 @@ mod tests {
         for row in [
             r#"{"status":{"error":"down"},"reachable":true}"#,
             r#"{"status":5,"reachable":true}"#,
+        ] {
+            assert_eq!(reach(row), down("unreadable status"), "{row}");
+        }
+        for row in [
             r#"{"status":"","reachable":true}"#,
             r#"{"status":""}"#,
             "{}",
@@ -521,5 +558,52 @@ mod tests {
             Reach::Unreachable("REACHABLE,".into()),
             "a different word is kept verbatim as unreachable"
         );
+    }
+
+    #[test]
+    fn whitespace_around_brace_alternates_is_not_part_of_a_label() {
+        let split = |s: &str| split_selectors(s).unwrap();
+        assert_eq!(split("{alpha, bravo}"), ["{alpha,bravo}"]);
+        assert_eq!(split(" web-{ 1 ,2\t}, db-1 "), ["web-{1,2}", "db-1"]);
+        // Outside braces whitespace is left alone: it can only make the selector match nothing.
+        assert_eq!(split("a b"), ["a b"]);
+        let all = entries(&["alpha", "bravo", "charlie"]);
+        let picked = select(&all, &split("{alpha, bravo}")).unwrap();
+        assert_eq!(picked, entries(&["alpha", "bravo"]));
+    }
+
+    #[test]
+    fn check_rows_are_identified_like_list_rows() {
+        let rows = pairs(
+            r#"[
+                {"host":{"label":"wrapped"},"status":"reachable"},
+                {"label":"","host":"named-by-host","status":"reachable"},
+                {"label":"","status":"reachable"}
+            ]"#,
+        );
+        assert_eq!(
+            rows,
+            [
+                ("wrapped".to_string(), Reach::Reachable),
+                ("named-by-host".to_string(), Reach::Reachable)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_status_that_is_not_text_is_never_reachable() {
+        let rows = pairs(
+            r#"[
+                {"label":"a","status":{"code":"down"},"reachable":true},
+                {"label":"b","state":7,"reachable":true,"detail":"odd"},
+                {"label":"c","status":null,"reachable":true}
+            ]"#,
+        );
+        assert_eq!(rows[0].1, Reach::Unreachable("unreadable status".into()));
+        assert_eq!(
+            rows[1].1,
+            Reach::Unreachable("unreadable status: odd".into())
+        );
+        assert_eq!(rows[2].1, Reach::Reachable, "null is an absent status");
     }
 }

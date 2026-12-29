@@ -70,6 +70,14 @@ git -C "$UP2" -c user.name=t -c user.email=t@example.com commit -q --allow-empty
 HOME="$W/home" SRC_DIR="$W/src2" PREFIX="$W/prefix" REPO_URL="$UP2" NO_BUILD=1 bash "$ROOT/install.sh" >/dev/null 2>&1
 [ "$(git -C "$W/src2" rev-parse HEAD)" = "$(git -C "$UP2" rev-parse main)" ] || fail "default-branch fallback"
 
+# A default branch renamed upstream is followed; the stale local `main` is never installed.
+git -C "$UP2" branch -m main trunk
+git -C "$UP2" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m two
+HOME="$W/home" SRC_DIR="$W/src2" PREFIX="$W/prefix" REPO_URL="$UP2" NO_BUILD=1 bash "$ROOT/install.sh" >/dev/null 2>&1 || fail "renamed default branch broke the update"
+[ "$(git -C "$W/src2" rev-parse HEAD)" = "$(git -C "$UP2" rev-parse trunk)" ] || fail "renamed default branch was not followed"
+if out="$(HOME="$W/home" SRC_DIR="$W/src2" PREFIX="$W/prefix" REPO_URL="$UP2" REF=main NO_BUILD=1 bash "$ROOT/install.sh" 2>&1)"; then fail "a branch deleted upstream was installed from the stale local copy"; fi
+echo "$out" | grep -q "branch main no longer exists" || fail "deleted branch message: $out"
+
 # Piped into bash (the curl | bash shape): runs fully, and --help works.
 rm -rf "$W/src3"
 out="$(HOME="$W/home" SRC_DIR="$W/src3" PREFIX="$W/prefix" REPO_URL="$UP" NO_BUILD=1 bash < "$ROOT/install.sh" 2>&1)"
@@ -130,6 +138,15 @@ echo "$out" | grep -q "tag v0.7.0 declares Cargo version 0.6.0" || fail "mislabe
 if out="$(REF=v0.7.0 run3)"; then fail "pinned mislabelled release tag was installed"; fi
 REF="$(git -C "$UP3" rev-parse main)" run3 >/dev/null || fail "commit REF was refused"
 git -C "$UP3" tag -d v0.7.0 >/dev/null
+
+# A branch named like a release does not take the tag's place, selected or pinned: its tip
+# would be installed under the release's name without the version check.
+git -C "$UP3" branch v0.4.0 main
+for ref in "" v0.4.0; do
+  out="$(REF="$ref" run3)" || fail "release tag shadowed by a branch broke the install: $out"
+  [ "$(head3)" = "$(git -C "$UP3" rev-parse 'refs/tags/v0.4.0^{commit}')" ] || fail "a branch named v0.4.0 was installed instead of the tag (REF='$ref')"
+done
+git -C "$UP3" branch -D v0.4.0 >/dev/null
 
 # A relative PREFIX is anchored to the caller's directory, not to SRC_DIR where the build runs.
 mkdir -p "$W/cwd"

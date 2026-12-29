@@ -50,7 +50,7 @@ One command: `fleet run [FLAGS] -- COMMAND`. Several arguments after `--` run ex
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A comma inside braces separates glob alternates (`web-{1,2}`). A selector that matches nothing is an error before anything runs. |
+| `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A comma inside braces separates glob alternates (`web-{1,2}`; whitespace around an alternate is ignored). A selector that matches nothing is an error before anything runs. |
 | `--timeout DURATION` | `60s` | How long to wait for the command on each host. On expiry the host is `timeout` and its session is killed. Durations are more than zero and at most 7 days. |
 | `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). `rex` enforces it; if it does not answer, fleet gives up 5 seconds later. |
 | `--call-timeout DURATION` | `10s` | Limit for each short rex call (`new`, `capture`, `kill`). |
@@ -81,7 +81,7 @@ Do not put secrets on the command line. Arguments are visible in `ps` on the hos
 | 2 | At least one host was `unreachable`, `timeout` or `skipped` (a selected host that never ran is not success). Wins over 1. |
 | 64 | Usage error or safety refusal: empty command, no `--yes` without a terminal (when there is a reachable host to run on), a selector matching nothing, no hosts, every host skipped. Nothing ran. |
 | 70 | Internal error, for example `rex` could not be started or its host list was not understood. |
-| 130 | Interrupted by SIGINT, SIGTERM or SIGHUP (a closed terminal or a dropped SSH connection). Sessions were killed and a `run_finish` record says `interrupted`. After a second signal fleet starts the kills, names any session it may leave behind and exits without a `run_finish` record. A signal before the run starts (at the prompt, for example) ends fleet the usual way, with nothing to clean up. Under `nohup`, SIGHUP stays ignored. |
+| 130 | Interrupted by SIGINT, SIGTERM or SIGHUP (a closed terminal or a dropped SSH connection). Sessions were killed and a `run_finish` record says `interrupted`. After a second signal fleet starts the kills, names any session it may leave behind and exits without a `run_finish` record. A signal before any session exists (while reading the host list, checking reachability or asking for confirmation) also exits 130: the `rex` call in flight is killed and nothing is recorded. |
 
 Clap's own usage errors are mapped to 64 too, so 2 always means "a selected host was unreachable, timed out or was skipped".
 

@@ -292,8 +292,13 @@ fn script_carries(arg: &str) -> Option<&'static str> {
         return None;
     }
     let script = mark_line_ends(arg);
-    let words = shlex::split(&script)
-        .unwrap_or_else(|| script.split_whitespace().map(str::to_string).collect());
+    let mut words = shlex::split(&script).unwrap_or_default();
+    // shlex splits on space, tab and newline only: a word it hands back whole (`a\rb`,
+    // a no-break space) is split on any whitespace instead, or the recursion below
+    // would never shorten it.
+    if words.is_empty() || words.iter().any(|word| word.len() >= arg.len()) {
+        words = script.split_whitespace().map(str::to_string).collect();
+    }
     // A flag counts only with a value after it (`--with-token < file` reads the host's file).
     // Long words are not judged here: scripts are full of commit ids and long names.
     words.iter().enumerate().find_map(|(i, word)| {
@@ -708,6 +713,27 @@ mod tests {
                 secret_hits(&ok)
             );
         }
+    }
+
+    /// shlex does not split on these, so each came back whole and recursed without end.
+    #[test]
+    fn whitespace_shlex_does_not_split_on_cannot_overflow_the_stack() {
+        for arg in [
+            "a\rb",
+            "echo a\r\necho b",
+            "a\u{a0}b",
+            "x\u{3000}y",
+            "printf a\u{c}b",
+            "\r",
+            "\u{2028}",
+            "'\u{b}",
+        ] {
+            assert!(secret_hits(&v(&[arg])).is_empty(), "{arg:?}");
+        }
+        let hits = secret_hits(&v(&["mysql\u{a0}--password\u{a0}hunter2"]));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let hits = secret_hits(&v(&["mysql --password hunter2\r\n"]));
+        assert_eq!(hits.len(), 1, "{hits:?}");
     }
 
     #[test]

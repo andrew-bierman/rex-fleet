@@ -287,7 +287,7 @@ def test_confirmation_on_a_terminal(fx):
         equal(code, 64, f"answer {keys!r}:\n{screen}")
         check("not confirmed; nothing ran" in screen, screen)
     code, screen = on_terminal(fx, args, "[y/N]", b"\x03")
-    equal(code, -signal.SIGINT, f"Ctrl-C at the prompt:\n{screen}")
+    equal(code, 130, f"Ctrl-C at the prompt:\n{screen}")
     check(not (fx.root / "confirmed").exists(), "an unconfirmed command ran")
     equal(run_ids(fx), before, "an unconfirmed run left records")
 

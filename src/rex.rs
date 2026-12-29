@@ -238,6 +238,11 @@ impl RexClient {
         }
     }
 
+    /// The longest a `rex new` call can take before its guard cuts it off.
+    pub fn new_guard(&self) -> Duration {
+        self.call_timeout + Duration::from_secs(5)
+    }
+
     async fn call(
         &self,
         host: Option<&str>,

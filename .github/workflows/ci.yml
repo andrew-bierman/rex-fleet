@@ -34,7 +34,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         id: unit
-        run: cargo test --locked --lib --bins --test cli --test docs --test safety
+        run: cargo test --locked --lib --bins --test cli --test docs --test safety --test stub_e2e
       - name: Install verified Rex 1.0.1 (API 31)
         run: |
           cd "$RUNNER_TEMP"

@@ -1,6 +1,6 @@
 # Tests
 
-- `mise run test`: unit tests in `src/`, `tests/cli.rs` (help and argument handling, no Rex needed), `tests/safety.rs` (the secrets refusal, no Rex needed) and `tests/docs.rs` (README and DESIGN lint).
+- `mise run test`: unit tests in `src/`, `tests/cli.rs` (help and argument handling, no Rex needed), `tests/safety.rs` (the secrets refusal, no Rex needed), `tests/stub_e2e.rs` (whole runs against a scripted stand-in for `rex`, no Rex needed) and `tests/docs.rs` (README and DESIGN lint).
 - `mise run test:lua`: `tests/lua/setup_test.lua`, the Amber shim (needs `luajit`, no Rex).
 - `mise run test:e2e` (`scripts/e2e`): everything that needs `rex` on `PATH`. It fails when `rex` is missing.
   - `tests/e2e.rs`: real `fleet` and `rex` with fixture host lists, for failures a healthy server will not produce. Run alone with `cargo test`, it skips with a message when `rex` is missing.
@@ -27,6 +27,12 @@
   completes, the failed connection has no session, and the live server has no
   remaining sessions.
 - The signal tests exercise cleanup of already-created fixture sessions.
+
+- `tests/fixtures/scripted-rex` has no server at all. Its sessions are directories in the
+  test's own scratch directory under Cargo's target dir, and a test replaces single calls
+  with shell snippets to hang, fail or flood on demand. `tests/stub_e2e.rs` uses it for
+  the failures a real server will not produce on request: a hung call with a child
+  process, a signal before any session exists, a closed stderr, two labels on one server.
 
 ## Fixtures
 
