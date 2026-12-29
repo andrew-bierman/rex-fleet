@@ -430,7 +430,8 @@ impl RexClient {
 
     /// `rex -S H ls --json` (docs l.5895; OBSERVED shape
     /// `{"sessions":[{"session_id","label"}]}`). Read-only. Used to find sessions a failed
-    /// `new` may have left behind.
+    /// `new` may have left behind, and to see that a session is still there before a dropped
+    /// `wait` is attached again.
     pub async fn sessions(&self, host: &str) -> Result<Output> {
         self.call(Some(host), self.call_timeout, strings(&["ls", "--json"]))
             .await
