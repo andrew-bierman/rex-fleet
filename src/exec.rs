@@ -470,6 +470,8 @@ pub async fn fan_out(
         tokio::select! {
             Some(joined) = set.join_next_with_id() => land(joined, &names, &mut progress),
             _ = beat.tick(), if progress.enabled() => progress.heartbeat(),
+            // Never a panic here: it would skip the cleanup below.
+            else => break,
         }
     }
     // Always: this also catches a session whose task panicked or whose kill failed once.
