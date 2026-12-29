@@ -1,0 +1,9 @@
+{
+  "kind": "package",
+  "start": "0.3.1",
+  "files": [
+    { "file": "Cargo.toml", "match": "^version = \"([^\"]+)\"$" },
+    { "file": "Cargo.lock", "match": "^name = \"rex-fleet\"\nversion = \"([^\"]+)\"$" }
+  ],
+  "dispatch": [{ "workflow": "release.yml" }]
+}

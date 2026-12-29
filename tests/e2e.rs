@@ -1088,6 +1088,37 @@ fn a_new_that_hangs_after_creating_the_session_is_recovered_by_label() {
 }
 
 #[test]
+fn a_new_that_rex_times_out_is_looked_for_after_a_moment() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_TIMEOUT", "late");
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let e = lab.event("alpha");
+    assert_eq!(e["orphans_killed"].as_array().unwrap().len(), 1, "{e}");
+    assert!(e["orphan_warning"].is_null(), "{e}");
+    assert!(event_sessions_on_server(&lab).is_empty(), "session leaked");
+}
+
+#[test]
+fn a_new_that_timed_out_with_no_session_yet_is_not_called_clean() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_TIMEOUT", "never");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1));
+    let e = lab.event("alpha");
+    let warning = e["orphan_warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("may still appear"), "{e}");
+    assert!(stdout.contains("WARNING: alpha"), "{stdout}");
+}
+
+#[test]
 fn a_new_with_unparsable_json_is_recovered_by_label() {
     need_rex!();
     let lab = lab_with_hosts(&["alpha"]);
@@ -1425,6 +1456,32 @@ fn sighup_does_the_same() {
     signal_cleanup_case(libc::SIGHUP, false);
 }
 
+/// Regression: an ignored SIGHUP is inherited through exec, so `sighup_does_the_same` failed
+/// (fleet hung until the harness gave up) whenever `cargo test` itself ran under `nohup` or a
+/// detached job runner. Run that test in a child test binary whose SIGHUP is ignored.
+#[test]
+fn the_sighup_test_does_not_depend_on_how_the_tests_were_launched() {
+    need_rex!();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "sighup_does_the_same", "--test-threads=1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: signal(2) is async-signal-safe. This is what nohup does before it execs.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let o = cmd.output().unwrap();
+    assert!(
+        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("1 passed"),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 #[test]
 fn a_second_signal_exits_130_and_still_leaves_no_sessions() {
     need_rex!();
@@ -1570,4 +1627,105 @@ fn under_nohup_a_hangup_does_not_stop_the_run() {
     unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
     assert_eq!(wait_exit(&mut child, Duration::from_secs(30)), Some(0));
     assert_eq!(lab.output_of(&lab.event("alpha")).trim(), "survived");
+}
+
+/// Fills `pipe` until not one more byte fits, so the next write to it blocks.
+fn fill(pipe: &mut std::io::PipeWriter) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl(2) on a descriptor this function borrows.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    for size in [4096, 1] {
+        while pipe.write(&vec![b'x'; size]).is_ok() {}
+    }
+    unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+}
+
+#[test]
+fn a_signal_stops_the_run_even_when_stderr_is_stalled() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    // Nobody reads this end, as with a paused terminal or `2>&1 | less`.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut child = lab
+        .command(&["--yes", "--timeout", "120s", "--", "sleep", "300"])
+        .stdout(Stdio::null())
+        .stderr(writer.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    assert!(lab.servers[0].wait_sessions(1, Duration::from_secs(20)));
+    fill(&mut writer);
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let code = wait_exit(&mut child, Duration::from_secs(15));
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(reader);
+    assert_eq!(code, Some(130), "the signal did not stop the run");
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
+    assert_eq!(lab.finish()["interrupted"], true);
+}
+
+#[test]
+fn a_second_signal_exits_even_when_stderr_is_stalled() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut child = lab
+        .command(&["--yes", "--call-timeout", "60s", "--", "sleep", "300"])
+        .env("FLEET_SHIM_NEW_HANG", "30")
+        .stdout(Stdio::null())
+        .stderr(writer.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    assert!(lab.servers[0].wait_sessions(1, Duration::from_secs(20)));
+    fill(&mut writer);
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    std::thread::sleep(Duration::from_millis(300));
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let code = wait_exit(&mut child, Duration::from_secs(10));
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(reader);
+    assert_eq!(code, Some(130));
+}
+
+#[test]
+fn an_orphan_whose_first_kill_fails_is_killed_by_the_retry() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let o = lab
+        .command(&["--yes", "--", "sleep", "300"])
+        .env_remove("FLEET_SESSION_LABEL")
+        .env("FLEET_SHIM_NEW_TRUNCATE", "1")
+        .env("FLEET_SHIM_KILL_FAIL_TIMES", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let e = lab.event("alpha");
+    assert_eq!(e["orphans_killed"].as_array().unwrap().len(), 1, "{e}");
+    assert!(e["orphan_warning"].is_null(), "{e}");
+    assert!(lab.servers[0].sessions().is_empty(), "orphan leaked");
+}
+
+#[test]
+fn a_session_with_an_unusable_block_id_is_still_killed_by_its_id() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    // With FLEET_SESSION_LABEL set (as here) nothing is killed by label: the id must do.
+    let o = lab
+        .command(&["--yes", "--", "sleep", "300"])
+        .env("FLEET_SHIM_NEW_HOSTILE_BLOCK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let e = lab.event("alpha");
+    assert_eq!(e["error_kind"], "protocol", "{e}");
+    assert_eq!(e["killed"], true, "{e}");
+    assert!(lab.servers[0].sessions().is_empty(), "session leaked");
+    assert!(
+        lab.calls().iter().all(|c| !c.args.contains("--help")),
+        "the block id reached argv"
+    );
 }

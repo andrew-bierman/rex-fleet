@@ -23,7 +23,14 @@ pub fn classify(stdout: &str, stderr: &str, code: Option<i32>) -> Outcome {
     if stderr.contains("wait timed out") {
         return Outcome::Timeout;
     }
-    if stderr.contains("block") && stderr.contains("closed") {
+    // Rex names the block by id (`block block:01a2... closed`); a bare "block" could be part of a
+    // host label or any other word in a connection error, and "closed" further on is about
+    // something else (`waiting for block:01a2...: connection closed`).
+    let block_closed = |rest: &str| {
+        rest.split_once(char::is_whitespace)
+            .is_some_and(|(_id, after)| after.starts_with("closed"))
+    };
+    if stderr.split("block:").skip(1).any(block_closed) {
         return Outcome::Closed;
     }
     // Exit 3 is "not found": the block or its session was gone before the wait began.
@@ -43,18 +50,23 @@ pub fn is_cap_error(stderr: &str) -> bool {
 }
 
 pub fn describe(stderr: &str, code: Option<i32>) -> String {
-    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    // Cleaned first: a line of nothing but escape sequences is blank, and a colour reset after
+    // a colon would hide that the reason follows.
+    let mut lines = stderr
+        .lines()
+        .map(|l| clean_line(l.trim()).trim().to_string())
+        .filter(|l| !l.is_empty());
     let text = match (lines.next(), code) {
         // `host "x" could not be reached:` puts the reason on the next line (OBSERVED, rex 1.0.1).
         (Some(line), _) if line.ends_with(':') => match lines.next() {
             Some(reason) => format!("{line} {reason}"),
-            None => line.to_string(),
+            None => line,
         },
-        (Some(line), _) => line.to_string(),
+        (Some(line), _) => line,
         (None, Some(c)) => format!("rex exited with status {c} and no message"),
         (None, None) => "rex did not exit on its own".to_string(),
     };
-    truncate_chars(&clean_line(&text), 300)
+    truncate_chars(&text, 300)
 }
 
 fn exit_code_in(stdout: &str) -> Option<i32> {
@@ -153,6 +165,16 @@ mod tests {
     }
 
     #[test]
+    fn a_host_label_with_block_in_it_does_not_make_a_lost_connection_a_closed_block() {
+        let lost = "Error: host \"blockchain-1\" could not be reached:\n  connection closed\n";
+        assert!(
+            matches!(classify("", lost, Some(4)), Outcome::Transport(m) if m.contains("blockchain-1"))
+        );
+        let io = "Error: reading block output: connection closed by peer";
+        assert!(matches!(classify("", io, Some(1)), Outcome::Transport(_)));
+    }
+
+    #[test]
     fn closed_block() {
         let err = "Error: block block:01a2...f68af4 closed";
         assert_eq!(classify("", err, Some(1)), Outcome::Closed);
@@ -213,5 +235,35 @@ mod tests {
             "Error: status=500 code=internal fork/exec failed"
         ));
         assert!(!is_cap_error("maximum of 3 sessions"));
+    }
+
+    #[test]
+    fn a_connection_lost_while_waiting_on_a_block_is_not_a_closed_block() {
+        for lost in [
+            "Error: waiting for block:01a2-f68a: connection closed by peer",
+            "Error: wait block:01a2-f68a: read unix: use of closed network connection",
+            "Error: block:01a2-f68a: stream reset\nconnection closed\n",
+        ] {
+            assert!(
+                matches!(classify("", lost, Some(1)), Outcome::Transport(_)),
+                "{lost}"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_sequences_do_not_hide_the_reason() {
+        assert_eq!(
+            describe("\x1b[31m\nError: disk full\x1b[0m\n", Some(1)),
+            "Error: disk full"
+        );
+        assert_eq!(
+            describe("\x1b[31mError: host x:\x1b[0m\n  timed out\n", Some(4)),
+            "Error: host x: timed out"
+        );
+        assert_eq!(
+            describe("\x1b[0m\n", Some(9)),
+            "rex exited with status 9 and no message"
+        );
     }
 }

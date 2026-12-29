@@ -35,35 +35,38 @@ struct RegistryInner {
 type Pairs = Vec<(String, String)>;
 
 impl Registry {
-    pub fn creating(&self, host: &str, label: &str) {
+    /// Cleanup must still work after a host task panicked while holding the lock: the data is a
+    /// set of ids that every update leaves whole, so a poisoned lock is safe to keep using.
+    fn inner(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
         self.0
             .lock()
-            .unwrap()
-            .creating
-            .insert(host.into(), label.into());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn creating(&self, host: &str, label: &str) {
+        self.inner().creating.insert(host.into(), label.into());
     }
     /// The `new` on `host` is settled: registered, recovered or warned about.
     pub fn created(&self, host: &str) {
-        self.0.lock().unwrap().creating.remove(host);
+        self.inner().creating.remove(host);
     }
     /// Live sessions as (session, host) and creates in flight as (host, label), read together
     /// so a `new` that returns right now is in one of them.
     pub fn owed(&self) -> (Pairs, Pairs) {
         let pairs =
             |m: &BTreeMap<String, String>| m.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
-        let g = self.0.lock().unwrap();
+        let g = self.inner();
         (pairs(&g.live), pairs(&g.creating))
     }
     pub fn add(&self, session: &str, host: &str) {
-        let mut g = self.0.lock().unwrap();
+        let mut g = self.inner();
         g.live.insert(session.into(), host.into());
         g.seen.insert(session.into());
     }
     pub fn remove(&self, session: &str) {
-        self.0.lock().unwrap().live.remove(session);
+        self.inner().live.remove(session);
     }
     pub fn is_known(&self, session: &str) -> bool {
-        self.0.lock().unwrap().seen.contains(session)
+        self.inner().seen.contains(session)
     }
 }
 
@@ -141,8 +144,8 @@ pub fn manual_cleanup(host: &str, label: &str, why: &str) -> String {
 /// A `FLEET_SESSION_LABEL` can match sessions fleet did not create, so then nothing is
 /// killed by label. If the host cannot be asked, a kill fails or the label is not unique,
 /// say so, with the commands to finish the job by hand.
-async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, expired: bool, res: &mut HostResult) {
-    if expired {
+async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, cut_off: bool, res: &mut HostResult) {
+    if cut_off {
         // Give a `new` that was cut off a moment to land on the server before looking.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -161,9 +164,17 @@ async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, expired: bool, res:
         res.orphan_warning = Some(manual("could not list its sessions"));
         return;
     };
+    let found: Vec<String> = found
+        .into_iter()
+        .filter(|id| !ctx.registry.is_known(id))
+        .collect();
+    // No answer in time is not a refusal: the server can still be creating the session.
+    if cut_off && found.is_empty() {
+        res.orphan_warning = Some(manual("`rex new` timed out and it may still appear"));
+    }
     let mut failed = false;
-    for id in found.into_iter().filter(|id| !ctx.registry.is_known(id)) {
-        match kill_session(ctx, host, &id).await {
+    for id in found {
+        match kill_with_retry(ctx, host, &id).await {
             Ok(()) => res.orphans_killed.push(id),
             Err(_) => failed = true,
         }
@@ -199,7 +210,9 @@ async fn run_host_inner(ctx: &Ctx, host: &str, label: &str) -> HostResult {
     if !created.success() {
         // At a server limit the create was refused, so there is nothing to look for.
         if !is_cap_error(&created.stderr) {
-            recover_orphans(ctx, host, label, created.guard_expired, &mut res).await;
+            // Rex's own `--timeout` cuts a `new` off before fleet's guard does.
+            let cut_off = created.guard_expired || created.stderr.contains("timed out");
+            recover_orphans(ctx, host, label, cut_off, &mut res).await;
         }
         res.duration_ms = elapsed();
         return if created.guard_expired {
@@ -228,7 +241,7 @@ async fn run_host_inner(ctx: &Ctx, host: &str, label: &str) -> HostResult {
         res.duration_ms = elapsed();
         let kill = kill_with_retry(ctx, host, &session.session_id).await;
         settle_kill(&mut res, kill);
-        return res.with_error(ErrorKind::Protocol, "rex new returned no block id");
+        return res.with_error(ErrorKind::Protocol, "rex new returned no usable block id");
     };
     res.block = Some(block.clone());
     if ctx.cancel.is_cancelled() {
@@ -438,4 +451,30 @@ pub async fn fan_out(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_while_holding_the_registry_does_not_stop_cleanup_from_seeing_sessions() {
+        let reg = Registry::default();
+        reg.add("session:aa", "alpha");
+        reg.creating("bravo", "fleet-x-2");
+        let poisoner = reg.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.0.lock().unwrap();
+            panic!("host task died holding the registry");
+        })
+        .join();
+        assert!(reg.0.is_poisoned());
+        let (live, creating) = reg.owed();
+        assert_eq!(live, [("session:aa".to_string(), "alpha".to_string())]);
+        assert_eq!(creating, [("bravo".to_string(), "fleet-x-2".to_string())]);
+        reg.remove("session:aa");
+        reg.created("bravo");
+        assert!(reg.is_known("session:aa"));
+        assert_eq!(reg.owed(), (vec![], vec![]));
+    }
 }

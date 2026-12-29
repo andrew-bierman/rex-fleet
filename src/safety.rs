@@ -156,8 +156,14 @@ fn is_secret_flag_assignment(word: &str) -> bool {
     })
 }
 
+// curl's `-u` in a cluster of switches that take no value (`-su`, `-sSLu`), alone or with the
+// `user:password` attached. A letter that takes a value would make the rest that value.
+static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:-[#046BfgIikLMNnpqRSsv]*[uU]|--(?:proxy-)?user=)(.*)$").expect("static regex")
+});
+
 /// Whether `words[i]` is a password by its place in a well-known command: `curl -u user:PW`,
-/// `sshpass -p PW`, `mysql -pPW`, `aws configure set aws_secret_access_key PW`.
+/// `sshpass -p PW`, `mysql -pPW`, `docker login -p PW`, `aws configure set aws_secret_access_key PW`.
 fn is_password_operand(words: &[String], i: usize) -> bool {
     let word = &words[i];
     // Only the command this word belongs to, not one before it in the same script.
@@ -175,9 +181,19 @@ fn is_password_operand(words: &[String], i: usize) -> bool {
             .any(|w| names.contains(&w.rsplit('/').next().unwrap_or(w)))
     };
     let literal = |v: &str| !v.is_empty() && !is_shell_expansion(v);
-    let user_password = matches!(prev.as_str(), "-u" | "--user" | "-U" | "--proxy-user")
-        && runs(&["curl"])
-        && word.split_once(':').is_some_and(|(_, pw)| literal(pw));
+    let has_password = |value: &str| value.split_once(':').is_some_and(|(_, pw)| literal(pw));
+    let separate_value = prev == "--user"
+        || prev == "--proxy-user"
+        || CURL_USER.captures(prev).is_some_and(|c| c[1].is_empty());
+    // `-uuser:password` and `--user=user:password` carry it in the same word.
+    let attached_value = CURL_USER
+        .captures(word)
+        .is_some_and(|c| has_password(&c[1]));
+    let user_password = (separate_value && has_password(word) || attached_value) && runs(&["curl"]);
+    // `docker login -p PW`; `docker run -p 8080:80` publishes a port.
+    let login = runs(&["docker", "podman", "nerdctl", "buildah"])
+        && before.iter().any(|w| w == "login")
+        && ((prev == "-p" && literal(word)) || word.strip_prefix("-p").is_some_and(literal));
     let attached = word.strip_prefix("-p").is_some_and(literal)
         && (runs(&["mysql", "mysqldump", "mysqladmin", "mariadb"])
             || prev.rsplit('/').next() == Some("sshpass"));
@@ -187,7 +203,7 @@ fn is_password_operand(words: &[String], i: usize) -> bool {
         && literal(word);
     let aws =
         matches!(prev.as_str(), "aws_secret_access_key" | "aws_session_token") && literal(word);
-    user_password || attached || separate || aws
+    user_password || login || attached || separate || aws
 }
 
 fn has_secret_assignment(arg: &str) -> bool {
@@ -241,18 +257,47 @@ fn is_long_blob(arg: &str) -> bool {
         && arg.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// `script` with a `;` after each newline that ends a command. Splitting into words drops the
+/// newline, and the next line would then read as more arguments of the command before it. A
+/// quoted or escaped newline ends nothing, and quotes in a comment quote nothing.
+fn mark_line_ends(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut quote = None;
+    let mut comment = false;
+    let mut word_start = true;
+    let mut chars = script.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        match (quote, c) {
+            (None, '\n') => {
+                out.push_str("; ");
+                comment = false;
+            }
+            _ if comment => {}
+            (None | Some('"'), '\\') => out.extend(chars.next()),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '#') if word_start => comment = true,
+            (Some(q), _) if q == c => quote = None,
+            _ => {}
+        }
+        word_start = quote.is_none() && c.is_whitespace();
+    }
+    out
+}
+
 /// What a script-like argument (one that contains whitespace) carries among its words. The
 /// whole-argument rules cannot see a flag or a token that is only one word of a script.
 fn script_carries(arg: &str) -> Option<&'static str> {
     if !arg.contains(char::is_whitespace) {
         return None;
     }
-    // Every word is shorter than `arg` (whitespace or quoting was removed), so this ends.
+    let script = mark_line_ends(arg);
+    let mut words = shlex::split(&script).unwrap_or_default();
     // shlex splits on space, tab and newline only: a word it hands back whole (`a\rb`,
-    // a no-break space) is split on any whitespace instead, or this would never end.
-    let mut words = shlex::split(arg).unwrap_or_default();
+    // a no-break space) is split on any whitespace instead, or the recursion below
+    // would never shorten it.
     if words.is_empty() || words.iter().any(|word| word.len() >= arg.len()) {
-        words = arg.split_whitespace().map(str::to_string).collect();
+        words = script.split_whitespace().map(str::to_string).collect();
     }
     // A flag counts only with a value after it (`--with-token < file` reads the host's file).
     // Long words are not judged here: scripts are full of commit ids and long names.
@@ -265,8 +310,11 @@ fn script_carries(arg: &str) -> Option<&'static str> {
             Some("a secret-looking flag")
         } else if is_password_operand(&words, i) {
             Some("a password for a command")
-        } else {
+        } else if word.len() < arg.len() {
+            // Whitespace or quoting was removed. Only ever going shorter makes this end.
             script_carries(word)
+        } else {
+            None
         }
     })
 }
@@ -488,6 +536,41 @@ mod tests {
     }
 
     #[test]
+    fn clustered_and_attached_curl_passwords_and_registry_logins_are_flagged() {
+        for bad in [
+            v(&["curl", "-su", "admin:hunter2", "https://x"]),
+            v(&["curl", "-fsSLu", "admin:hunter2", "https://x"]),
+            v(&["curl", "-uadmin:hunter2", "https://x"]),
+            v(&["curl", "-suadmin:hunter2", "https://x"]),
+            v(&["curl", "--user=admin:hunter2", "https://x"]),
+            v(&["curl", "--proxy-user=admin:hunter2", "https://x"]),
+            v(&["docker", "login", "-u", "me", "-p", "hunter2", "r.io"]),
+            v(&["podman", "login", "-phunter2", "r.io"]),
+            v(&["bash", "-c", "curl -su admin:hunter2 https://x"]),
+            v(&["bash", "-c", "docker login -u me -p hunter2"]),
+        ] {
+            assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
+            assert!(!redact(&bad).join(" ").contains("hunter2"), "{bad:?}");
+        }
+        for ok in [
+            v(&["curl", "-su", "admin", "https://x"]),
+            v(&["curl", "-Auser:agent", "https://x"]),
+            v(&["curl", "--user=me:$PW", "https://x"]),
+            v(&["curl", "-ume:$PW", "https://x"]),
+            v(&["docker", "run", "-p", "8080:80", "nginx"]),
+            v(&["docker", "login", "-u", "me", "--password-stdin"]),
+            v(&["bash", "-c", "docker login -u me -p \"$PW\""]),
+            v(&["bash", "-c", "docker login r.io; docker run -p 80:80 x"]),
+        ] {
+            assert!(
+                secret_hits(&ok).is_empty(),
+                "{ok:?}: {:?}",
+                secret_hits(&ok)
+            );
+        }
+    }
+
+    #[test]
     fn names_tags_settings_and_ids_are_not_flagged() {
         for ok in [
             v(&["docker", "pull", "ghcr.io/org/auth:1.2"]),
@@ -651,5 +734,29 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         let hits = secret_hits(&v(&["mysql --password hunter2\r\n"]));
         assert_eq!(hits.len(), 1, "{hits:?}");
+    }
+
+    #[test]
+    fn a_new_line_in_a_script_ends_the_command_before_it() {
+        for ok in [
+            "docker login r.io\ndocker run -p 8080:80 nginx",
+            "curl https://x\nmytool -u 1000:1000",
+            "app login --token\nuptime",
+            "# don't log in twice\ndocker login r.io\ndocker run -p 80:80 x",
+        ] {
+            let hits = secret_hits(&v(&["bash", "-c", ok]));
+            assert!(hits.is_empty(), "{ok:?}: {hits:?}");
+        }
+        // A continued or quoted line is still the same command.
+        for bad in [
+            "docker login r.io \\\n -u me -p hunter2",
+            "uptime\ncurl \\\n  -u admin:hunter2 https://x",
+            "curl -H 'a\nb' -u admin:hunter2 https://x",
+            "curl -H \"a\\\"\nb\" -u admin:hunter2 https://x",
+            "uptime\napp --password hunter2",
+            "ssh db '\nmysql --password hunter2\n'",
+        ] {
+            assert!(!secret_hits(&v(&["bash", "-c", bad])).is_empty(), "{bad:?}");
+        }
     }
 }

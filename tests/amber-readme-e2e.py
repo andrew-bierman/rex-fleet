@@ -3,7 +3,9 @@
 
 The snippet names the GitHub repo, so a plain run would clone and test the published release.
 Git's `insteadOf` in the fixture's HOME points that URL at a snapshot of the working tree,
-tagged with the version Cargo.toml declares.
+tagged with the version Cargo.toml declares. When the README's range rejects that version, the
+snapshot is stamped, as a release is, with the lowest one it accepts: branches declare 0.0.0, and
+a new minor release comes before the README edit that raises the range.
 """
 
 import json
@@ -67,6 +69,13 @@ def run_cmd(cmd, *, env, cwd=None, timeout=120, check=True):
     return res
 
 
+def in_caret_range(version, lowest):
+    """Whether ^lowest accepts version. Below 1.0 the minor number must match too."""
+    have, low = ([int(part) for part in text.split(".")] for text in (version, lowest))
+    fixed = 1 if low[0] else 2
+    return have[:fixed] == low[:fixed] and have >= low
+
+
 def snapshot(repo_root, root, env):
     """Commit the working tree to a throwaway repo and make Git serve it as the GitHub repo."""
     upstream = root / "upstream"
@@ -77,6 +86,16 @@ def snapshot(repo_root, root, env):
             (upstream / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(repo_root / name, upstream / name)
     version = re.search(r'^version = "([^"]+)"', (upstream / "Cargo.toml").read_text(), re.MULTILINE).group(1)
+    readme = extract_amber_lua_snippet((repo_root / "README.md").read_text(encoding="utf-8"))
+    lowest = re.search(r'version = "\^(\d+\.\d+\.\d+)"', readme).group(1)
+    if not in_caret_range(version, lowest):
+        for name in ("Cargo.toml", "Cargo.lock"):
+            before = f'name = "rex-fleet"\nversion = "{version}"'
+            text = (upstream / name).read_text(encoding="utf-8")
+            if text.count(before) != 1:
+                raise AssertionError(f"Expected one {before!r} in {name}")
+            (upstream / name).write_text(text.replace(before, f'name = "rex-fleet"\nversion = "{lowest}"'), encoding="utf-8")
+        version = lowest
     (root / ".gitconfig").write_text(
         "[user]\n\tname = fixture\n\temail = fixture@example.invalid\n"
         f'[url "file://{upstream}"]\n'

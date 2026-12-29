@@ -1,12 +1,9 @@
 name: Release
 
-# Merging a Cargo.toml version bump to main publishes v<version>. Other pushes to main
-# find that tag already there and stop. Pushing a v* tag by hand works too.
-# The branch run creates the release itself: tags made with GITHUB_TOKEN start no workflows.
+# Publishes the GitHub release for a version tag. version.yml starts it on each new tag.
+# By hand: gh workflow run release.yml --ref vX.Y.Z
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,46 +17,24 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compare the Cargo.toml version with published tags
-        id: version
+      - name: Require a version tag that matches Cargo.toml
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          tag="v$version"
-          publish=true
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
-              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml ($version)."
-              exit 1
-            fi
-          else
-            # Exit status 2 means no such tag; anything else nonzero is a real failure.
-            status=0
-            git ls-remote --exit-code origin "refs/tags/$tag" || status=$?
-            case "$status" in
-              0) publish=false; echo "$tag already exists. Nothing to release." ;;
-              2) echo "$tag is new. Releasing $GITHUB_SHA." ;;
-              *) exit "$status" ;;
-            esac
+          if [[ $GITHUB_REF_TYPE != tag || $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Run this on a version tag. $GITHUB_REF_TYPE $GITHUB_REF_NAME holds version $version."
+            exit 1
           fi
-          {
-            echo "tag=$tag"
-            echo "publish=$publish"
-          } >> "$GITHUB_OUTPUT"
 
   ci:
     needs: prepare
-    if: needs.prepare.outputs.publish == 'true'
     uses: ./.github/workflows/ci.yml
 
   release:
-    needs: [prepare, ci]
+    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -69,17 +44,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "$TAG is already released."
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME is already released."
             exit 0
           fi
-          args=(--title "$TAG" --generate-notes)
-          if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            args+=(--verify-tag)
-          else
-            args+=(--target "$GITHUB_SHA")
-          fi
-          gh release create "$TAG" "${args[@]}"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

@@ -37,6 +37,10 @@ class InstallError(Exception):
     pass
 
 
+class Interrupted(Exception):
+    """A signal. Not an InstallError, so no handler for a failed step can swallow it."""
+
+
 def require(condition, message):
     if not condition:
         raise InstallError(message)
@@ -376,6 +380,7 @@ def install(args, prefix, rows, target_platform):
                 publish(staged_manifest, manifest)
             journal.unlink()
         except BaseException:
+            ignore_signals()
             restored = True
             if started:
                 try:
@@ -461,16 +466,25 @@ def main():
     print("Local Rex installation and registry verification passed. Live reachability is pending.")
 
 
+SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def ignore_signals():
+    """A second signal must not cut the rollback short. Its Rex calls inherit this too."""
+    for signum in SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+
+
 def interrupted(signum, _frame):
-    raise InstallError(f"interrupted by signal {signum}")
+    ignore_signals()
+    raise Interrupted(f"interrupted by signal {signum}")
 
 
-signal.signal(signal.SIGTERM, interrupted)
-signal.signal(signal.SIGHUP, interrupted)
-signal.signal(signal.SIGINT, interrupted)
+for signum in SIGNALS:
+    signal.signal(signum, interrupted)
 try:
     main()
-except InstallError as error:
+except (InstallError, Interrupted) as error:
     sys.exit(f"install-grok-rex: {error}")
 except (OSError, ValueError, KeyError, TypeError):
     sys.exit("install-grok-rex: could not read, write or validate the account-local installation")
