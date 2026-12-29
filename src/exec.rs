@@ -323,8 +323,9 @@ async fn capture_output(ctx: &Ctx, host: &str, session: &str, block: &str, res: 
             let mut text = o.stdout_text();
             res.truncated = o.truncated();
             // Each invalid byte became a three-byte U+FFFD, so the text can be over the cap again.
-            if text.len() > ctx.max_output {
-                text.drain(..text.ceil_char_boundary(text.len() - ctx.max_output));
+            let (capped, over) = cap_lossy_text(text, ctx.max_output);
+            text = capped;
+            if over {
                 res.truncated = true;
             }
             res.scrollback_possibly_dropped = o.stdout_lines >= SCROLLBACK_WARN_LINES;
@@ -355,6 +356,24 @@ async fn capture_output(ctx: &Ctx, host: &str, session: &str, block: &str, res: 
         ),
         Err(e) => note(res, ErrorKind::Capture, format!("capture failed: {e:#}")),
     }
+    // A capture or save failure after a clean exit is not success: the output is
+    // missing, so the host is failed (exit 1) rather than ok with exit 0.
+    if res.state == State::Ok
+        && matches!(res.error_kind, Some(ErrorKind::Capture | ErrorKind::Store))
+    {
+        res.state = State::Failed;
+    }
+}
+
+/// Keep at most `cap` bytes of lossy text, dropping from the front on a char boundary.
+/// Returns the text and whether anything was dropped. `from_utf8_lossy` can expand one
+/// raw byte to a three-byte U+FFFD, so a byte cap applied before decoding is not enough.
+pub fn cap_lossy_text(mut text: String, cap: usize) -> (String, bool) {
+    if text.len() <= cap {
+        return (text, false);
+    }
+    text.drain(..text.ceil_char_boundary(text.len() - cap));
+    (text, true)
 }
 
 /// Kill every session still registered. Returns how each kill went, by session id.
@@ -456,6 +475,25 @@ pub async fn fan_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_lossy_text_keeps_at_most_the_cap_on_char_boundaries() {
+        // 2000 invalid bytes become 2000 three-byte replacements; the cap is in bytes.
+        let expanded = "\u{fffd}".repeat(2000);
+        let (capped, over) = cap_lossy_text(expanded, 1024);
+        assert!(over);
+        assert!(capped.len() <= 1024, "{} bytes", capped.len());
+        assert!(capped.chars().all(|c| c == '\u{fffd}'));
+        let (kept, over) = cap_lossy_text("hello".into(), 1024);
+        assert_eq!((kept.as_str(), over), ("hello", false));
+        // A cut inside a multi-byte character drops to the next boundary, not mid-char.
+        let (capped, over) = cap_lossy_text("ééééé".into(), 5);
+        assert!(
+            over && capped.len() <= 5,
+            "{capped:?} {} bytes",
+            capped.len()
+        );
+    }
 
     #[test]
     fn a_panic_while_holding_the_registry_does_not_stop_cleanup_from_seeing_sessions() {

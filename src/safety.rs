@@ -66,7 +66,7 @@ static KNOWN_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 });
 // A password that starts with `$` is a shell expansion, not a literal.
 static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@$][^/\s@]*@").expect("static regex")
+    Regex::new(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]*:([^/\s@]*)@").expect("static regex")
 });
 static LONG_BLOB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+=_-]{32,}$").expect("static regex"));
@@ -123,13 +123,50 @@ fn is_harmless_value(name: &str, value: &str) -> bool {
 }
 
 /// `$(...)`, `${...}`, `$NAME` or backticks: the secret is read on the host, not carried here.
+/// A `$` or backtick that is not a complete expansion is a literal character: `' $ecret99 '` and
+/// `` `ecret99 `` (no closing backtick) are carried here, so they are secrets, not expansions.
+/// `$NAME` counts only for a conventional all-caps name (`$PW`, `$API_TOKEN`); a mixed- or
+/// lower-case name (`$ecret99`, `$Secret`) is treated as literal, which is the safe side.
 fn is_shell_expansion(value: &str) -> bool {
     let value = value.strip_prefix('\\').unwrap_or(value);
-    let value = value.strip_prefix('"').unwrap_or(value);
-    value.starts_with('`')
-        || value.strip_prefix('$').is_some_and(|rest| {
-            rest.starts_with(|c: char| matches!(c, '(' | '{' | '_') || c.is_ascii_alphanumeric())
-        })
+    let value = value
+        .strip_prefix('"')
+        .or_else(|| value.strip_prefix('\''))
+        .unwrap_or(value);
+    if let Some(rest) = value.strip_prefix('`') {
+        // A backtick expansion needs a closing backtick with something inside it.
+        return rest.contains('`') && !rest.starts_with('`');
+    }
+    let Some(rest) = value.strip_prefix('$') else {
+        return false;
+    };
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    match first {
+        '(' => rest[1..].contains(')'),
+        '{' => rest[1..].contains('}'),
+        '?' | '#' | '@' | '*' | '$' | '!' | '-' | '0'..='9' => true,
+        'A'..='Z' | '_' => {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                .collect();
+            !name.is_empty()
+                && !rest[name.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
+
+/// Whether a URL in `arg` carries a password that is not read on the host.
+fn has_url_password(arg: &str) -> bool {
+    URL_USERINFO
+        .captures(arg)
+        .is_some_and(|caps| !caps[1].is_empty() && !is_shell_expansion(&caps[1]))
 }
 
 fn after_scheme(value: &str) -> &str {
@@ -145,8 +182,13 @@ fn has_bearer_token(arg: &str) -> bool {
 }
 
 /// A secret-looking flag whose value, if it has one, is carried here and not read on the host.
+/// A flag with no following value (`--with-token` at the end, or before another flag or a
+/// redirect) carries nothing, so it is not a hit.
 fn is_secret_flag_with(arg: &str, next: Option<&String>) -> bool {
-    is_secret_flag(arg) && !next.is_some_and(|value| is_harmless_value(arg, value))
+    is_secret_flag(arg)
+        && next.is_some_and(|value| {
+            !value.starts_with(['-', '<', '>', '|', '&', ';']) && !is_harmless_value(arg, value)
+        })
 }
 
 /// `--pass=VALUE`, for the flag names the assignment rule is too careful to look for.
@@ -253,6 +295,7 @@ fn is_secret_flag(arg: &str) -> bool {
 fn is_long_blob(arg: &str) -> bool {
     LONG_BLOB.is_match(arg)
         && !LONG_NAME.is_match(arg)
+        && !COMMIT_ID.is_match(arg)
         && arg.chars().any(|c| c.is_ascii_digit())
         && arg.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -323,9 +366,6 @@ fn script_carries(arg: &str) -> Option<&'static str> {
 /// a guarantee: argv is visible in `ps` on the target and, unless redacted, in run records.
 pub fn secret_args(argv: &[String]) -> Vec<(usize, String)> {
     let mut hits = Vec::new();
-    let is_git = argv
-        .first()
-        .is_some_and(|c| c.rsplit('/').next() == Some("git"));
     for (i, arg) in argv.iter().enumerate() {
         let n = i + 1;
         let why = if has_secret_assignment(arg) || is_secret_flag_assignment(arg) {
@@ -336,11 +376,11 @@ pub fn secret_args(argv: &[String]) -> Vec<(usize, String)> {
             format!("argument {n} contains a bearer token")
         } else if KNOWN_TOKEN.is_match(arg) {
             format!("argument {n} contains a token in a well-known format")
-        } else if URL_USERINFO.is_match(arg) {
+        } else if has_url_password(arg) {
             format!("argument {n} contains a URL with a password")
         } else if is_password_operand(argv, i) {
             format!("argument {n} is a password for a command")
-        } else if is_long_blob(arg) && !(is_git && COMMIT_ID.is_match(arg)) {
+        } else if is_long_blob(arg) {
             format!("argument {n} is a long token-like string")
         } else if let Some(what) = script_carries(arg) {
             format!("argument {n} is a script carrying {what}")
@@ -364,8 +404,11 @@ pub fn redact(argv: &[String]) -> Vec<String> {
     let mut out = argv.to_vec();
     for (i, _) in &flagged {
         out[*i] = REDACTED.into();
+        // Only the value after a secret-looking flag is redacted, not the next flag or
+        // a redirect that reads the value from a file on the host.
         if is_secret_flag(&argv[*i])
             && let Some(next) = out.get_mut(i + 1)
+            && !next.starts_with(['-', '<', '>', '|', '&', ';'])
         {
             *next = REDACTED.into();
         }
@@ -598,6 +641,8 @@ mod tests {
             v(&["bash", "-c", "curl -u \"me:$PW\" https://x"]),
             v(&["bash", "-c", "mysql -p\"$PW\" -e 'select 1'"]),
             v(&["mkdir", "-p", "a/b"]),
+            // A bare 40-hex commit id is an id, not a secret, wherever it appears.
+            v(&["x", "4be8542d0c1e7a9f3b2c6d8e5f4a1b0c9d8e7f6a"]),
         ] {
             assert!(
                 secret_hits(&ok).is_empty(),
@@ -609,7 +654,6 @@ mod tests {
         for bad in [
             v(&["curl", "-H", "X-Auth: hunter2"]),
             v(&["curl", "-d", "password: hunter2"]),
-            v(&["x", "4be8542d0c1e7a9f3b2c6d8e5f4a1b0c9d8e7f6a"]),
             v(&["x", "TOKEN=nothing-to-see"]),
             v(&["x", "TOKEN=no-really-secret"]),
         ] {
@@ -758,5 +802,88 @@ mod tests {
         ] {
             assert!(!secret_hits(&v(&["bash", "-c", bad])).is_empty(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn dollar_and_backtick_literals_are_secrets_but_expansions_are_not() {
+        // A `$` or backtick that is not a complete expansion is carried here, not read on the host.
+        for bad in [
+            v(&["x", "--password", "$ecret99"]),
+            v(&["x", "--password", "$Secret"]),
+            v(&["x", "--password", "`ecret99"]),
+            v(&["x", "--password", "`cat /etc/tok"]),
+            v(&["x", "--password", "${PW"]),
+            v(&["x", "--password", "$(cat /etc/tok"]),
+            v(&["bash", "-c", "mysql --password '$ecret99'"]),
+            v(&["bash", "-c", "mysql --password `ecret99"]),
+            v(&["bash", "-c", "curl -H 'Authorization: Bearer $ecret99' x"]),
+            v(&["git", "push", "https://u:$ecret99@example.com/r.git"]),
+            v(&["curl", "-u", "me:$ecret99", "https://x"]),
+        ] {
+            assert!(
+                !secret_hits(&bad).is_empty(),
+                "{bad:?}: {:?}",
+                secret_hits(&bad)
+            );
+        }
+        for ok in [
+            v(&["x", "--password", "$PW"]),
+            v(&["x", "--password", "${APP_TOKEN}"]),
+            v(&["x", "--password", "$(cat /etc/tok)"]),
+            v(&["x", "--password", "`cat /etc/tok`"]),
+            v(&["bash", "-c", "mysql --password \"$PW\" -e 'select 1'"]),
+            v(&[
+                "bash",
+                "-c",
+                "curl -H \"Authorization: Bearer $API_TOKEN\" x",
+            ]),
+            v(&["git", "push", "https://u:$GH_PW@example.com/r.git"]),
+            v(&["curl", "-u", "me:$PW", "https://x"]),
+        ] {
+            assert!(
+                secret_hits(&ok).is_empty(),
+                "{ok:?}: {:?}",
+                secret_hits(&ok)
+            );
+        }
+    }
+
+    #[test]
+    fn commit_ids_and_uuids_are_not_long_token_like() {
+        for ok in [
+            v(&["x", "4be8542d0c1e7a9f3b2c6d8e5f4a1b0c9d8e7f6a"]),
+            v(&[
+                "git",
+                "checkout",
+                "4be8542d0c1e7a9f3b2c6d8e5f4a1b0c9d8e7f6a",
+            ]),
+            v(&["x", "123e4567-e89b-12d3-a456-426614174000"]),
+        ] {
+            assert!(
+                secret_hits(&ok).is_empty(),
+                "{ok:?}: {:?}",
+                secret_hits(&ok)
+            );
+        }
+        // A 40-char hex string with a non-hex letter is still token-like.
+        assert!(!secret_hits(&v(&["x", "4be8542d0c1e7a9f3b2c6d8e5f4a1b0c9d8e7f6g"])).is_empty());
+    }
+
+    #[test]
+    fn a_secret_flag_with_no_value_is_not_a_hit() {
+        for ok in [
+            v(&["gh", "auth", "login", "--with-token"]),
+            v(&["x", "--password"]),
+            v(&["x", "--password", "--verbose"]),
+            v(&["x", "--password", "<", "/etc/pw"]),
+        ] {
+            assert!(
+                secret_hits(&ok).is_empty(),
+                "{ok:?}: {:?}",
+                secret_hits(&ok)
+            );
+            assert_eq!(redact(&ok), ok, "{ok:?}");
+        }
+        assert!(!secret_hits(&v(&["x", "--password", "hunter2"])).is_empty());
     }
 }
