@@ -350,12 +350,15 @@ mod tests {
 
     #[test]
     fn cmd_trunc_is_set_only_when_the_command_was_cut() {
-        // Too big whatever happens to the host list, so the command loop runs too.
+        // An oversized free-text field is capped, not the command: the command stays
+        // whole and `cmd_trunc` stays unset.
         let mut v = run_start(vec!["uptime".into()], vec!["a".into()]);
         v["user"] = Value::String("u".repeat(5000));
-        assert!(fit_to_limit(&mut v, 4095).is_err());
+        fit_to_limit(&mut v, 4095).unwrap();
+        assert!(serde_json::to_string(&v).unwrap().len() <= 4095);
         assert_eq!(v["cmd"], serde_json::json!(["uptime"]));
         assert_eq!(v["cmd_trunc"], false);
+        assert!(v["user"].as_str().unwrap().len() <= 256);
     }
 
     #[test]
