@@ -209,6 +209,8 @@ def test_run_uses_the_real_registry(fx):
     equal((finish["exit"], finish["counts"]["ok"], finish["counts"]["unreachable"]), (2, 2, 1),
           "run_finish")
     check("ghost" in result.stdout and "unreachable" in result.stdout, result.stdout)
+    # Both hosts that ran would be counted out of 2; the unreachable one never starts.
+    check("/2] " not in result.stderr, f"progress is for terminals only: {result.stderr}")
 
 
 def test_each_label_reaches_its_own_server(fx):
@@ -294,6 +296,9 @@ def test_confirmation_on_a_terminal(fx):
     code, screen = on_terminal(fx, args, "[y/N]", b"y\n")
     equal(code, 0, f"answer y:\n{screen}")
     check((fx.root / "confirmed").exists(), "the confirmed command did not run")
+    check("fleet: [1/1] alpha ok" in screen, f"no progress line on a terminal:\n{screen}")
+    check(screen.index("fleet: [1/1] alpha ok") < screen.index("ok 1  failed 0"),
+          f"progress must come before the summary:\n{screen}")
 
 
 def test_ctrl_c_on_a_terminal_cleans_up(fx):
