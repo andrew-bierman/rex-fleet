@@ -53,6 +53,17 @@ fixture_socket() {
   esac
 }
 
+# The first N calls of this kind in the run fail without reaching the server.
+fail_first() {
+  local n
+  for n in $(seq "$1"); do
+    if mkdir "$FLEET_SHIM_ROOT/$sub-failed-$n" 2>/dev/null; then
+      echo "shim: $2" >&2
+      exit 1
+    fi
+  done
+}
+
 if [ -n "$host" ]; then
   sock=$(awk -v h="$host" '$1 == h { print $2 }' "$FLEET_SHIM_MAP")
   if ! fixture_socket "$sock"; then
@@ -115,14 +126,14 @@ if [ -n "$host" ]; then
     echo "shim: connection reset by peer" >&2
     exit 1
   fi
+  if [ "$sub" = wait ] && [ -n "${FLEET_SHIM_WAIT_FAIL_TIMES:-}" ]; then
+    fail_first "$FLEET_SHIM_WAIT_FAIL_TIMES" "connection reset by peer"
+  fi
+  if [ "$sub" = capture ] && [ -n "${FLEET_SHIM_CAPTURE_FAIL_TIMES:-}" ]; then
+    fail_first "$FLEET_SHIM_CAPTURE_FAIL_TIMES" "connection reset by peer"
+  fi
   if [ "$sub" = kill ] && [ -n "${FLEET_SHIM_KILL_FAIL_TIMES:-}" ]; then
-    # The first N kills of the run fail without reaching the server.
-    for n in $(seq "$FLEET_SHIM_KILL_FAIL_TIMES"); do
-      if mkdir "$FLEET_SHIM_ROOT/kill-failed-$n" 2>/dev/null; then
-        echo "shim: kill failed" >&2
-        exit 1
-      fi
-    done
+    fail_first "$FLEET_SHIM_KILL_FAIL_TIMES" "kill failed"
   fi
   if [ "$sub" = kill ]; then
     "$real" -S "$sock" --autostart=false "${pre[@]}" "$@"
