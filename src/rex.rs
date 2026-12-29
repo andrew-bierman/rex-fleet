@@ -389,7 +389,8 @@ impl RexClient {
     }
 
     /// `rex -S H capture -s S -b B --trim --unwrap` (l.6070). No size flag exists, so the
-    /// tail is kept here, at `cap` bytes.
+    /// tail is kept here, at `cap` bytes. Read-only, so a failed call is made once more; one that
+    /// hung until the guard is not.
     pub async fn capture(
         &self,
         host: &str,
@@ -408,8 +409,12 @@ impl RexClient {
             "--unwrap".into(),
         ];
         let argv = Self::argv(Some(host), self.call_timeout, &sub)?;
-        self.exec(argv, cap, self.call_timeout + Duration::from_secs(5))
-            .await
+        let guard = self.call_timeout + Duration::from_secs(5);
+        let first = self.exec(argv.clone(), cap, guard).await?;
+        if first.success() || first.guard_expired {
+            return Ok(first);
+        }
+        self.exec(argv, cap, guard).await
     }
 
     /// `rex -S H kill S` (l.6096). Exit 3 means the id is not (or no longer) a session (OBSERVED).
