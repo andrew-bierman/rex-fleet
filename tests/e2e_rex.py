@@ -209,8 +209,8 @@ def test_run_uses_the_real_registry(fx):
     equal((finish["exit"], finish["counts"]["ok"], finish["counts"]["unreachable"]), (2, 2, 1),
           "run_finish")
     check("ghost" in result.stdout and "unreachable" in result.stdout, result.stdout)
-    # Both hosts that ran would be counted out of 2; the unreachable one never starts.
-    check("/2] " not in result.stderr, f"progress is for terminals only: {result.stderr}")
+    # stderr is a pipe here, so the plan is all it gets.
+    check("fleet: [" not in result.stderr, f"progress is for terminals only: {result.stderr}")
 
 
 def test_each_label_reaches_its_own_server(fx):

@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,9 @@ struct Writer {
     lines: SyncSender<String>,
     /// Resolves when the thread has written everything it was given.
     written: oneshot::Receiver<()>,
+    /// Set when `finish` stops waiting. The lines still queued are then dropped, so they
+    /// cannot land in the summary once the terminal takes writes again.
+    gave_up: Arc<AtomicBool>,
 }
 
 pub struct Progress {
@@ -61,16 +66,26 @@ impl Progress {
     fn with_writer(total: usize, mut write: impl FnMut(&str) + Send + 'static) -> Self {
         let (lines, queued) = sync_channel::<String>(QUEUE);
         let (all_written, written) = oneshot::channel();
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let stop = gave_up.clone();
         let thread = std::thread::Builder::new()
             .name("fleet-progress".into())
             .spawn(move || {
                 for line in queued {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     write(&line);
                 }
                 let _ = all_written.send(());
             });
         // Without a thread there is no progress, but the run goes on.
-        Self::new(total, thread.ok().map(|_| Writer { lines, written }))
+        let writer = Writer {
+            lines,
+            written,
+            gave_up,
+        };
+        Self::new(total, thread.ok().map(|_| writer))
     }
 
     pub fn enabled(&self) -> bool {
@@ -109,11 +124,14 @@ impl Progress {
         }
     }
 
-    /// Let the queued lines reach the terminal, but give up on one that is stalled.
+    /// Let the queued lines reach the terminal, but give up on one that is stalled. The line
+    /// being written then may still appear later; the ones behind it never do.
     pub async fn finish(self) {
-        if let Some(Writer { lines, written }) = self.writer {
-            drop(lines);
-            let _ = tokio::time::timeout(FLUSH, written).await;
+        if let Some(writer) = self.writer {
+            drop(writer.lines);
+            if tokio::time::timeout(FLUSH, writer.written).await.is_err() {
+                writer.gave_up.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -266,7 +284,7 @@ mod tests {
     fn hostile_labels_stay_one_short_clean_line() {
         let hostile = format!("a\nb\x1b[31m\u{202e}{}", "x".repeat(500));
         let landed = landed_line(1, 1, &result(&hostile, State::Ok, 100));
-        let waiting = waiting_line(Duration::from_secs(15), &[&hostile]);
+        let waiting = waiting_line(Duration::from_secs(15), &[hostile.as_str()]);
         for line in [landed, waiting] {
             assert!(!line.contains(['\n', '\x1b', '\u{202e}']), "{line:?}");
             assert!(line.chars().count() < 150, "{line:?}");
@@ -332,15 +350,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_gives_up_on_a_stalled_terminal() {
+    async fn finish_gives_up_on_a_stalled_terminal_and_drops_what_is_queued() {
+        let (entered_tx, entered) = channel();
         let (release, gate) = channel::<()>();
-        let progress = Progress::with_writer(1, move |_| {
+        let (tx, seen) = channel();
+        let progress = Progress::with_writer(1, move |line| {
+            let _ = entered_tx.send(());
             let _ = gate.recv();
+            let _ = tx.send(line.to_string());
         });
         progress.emit("stuck".into());
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        progress.emit("late".into());
         let started = Instant::now();
         progress.finish().await;
         assert!(started.elapsed() < FLUSH * 5, "{:?}", started.elapsed());
+        // The terminal takes writes again: the line in flight lands, the queued one does not.
         drop(release);
+        let lines: Vec<String> = seen.iter().collect();
+        assert_eq!(lines, ["stuck\n"]);
     }
 }
