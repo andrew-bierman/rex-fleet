@@ -9,17 +9,24 @@ use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
+use crate::classify::{Outcome, classify};
 use crate::sanitize::valid_label;
 
 /// The API revision this tool was written against (`rex whoami`, l.7351).
 pub const EXPECTED_API_REVISION: u32 = 31;
+
+/// How many times one `wait` is attached again after its connection dropped.
+pub const MAX_REATTACH: u32 = 3;
+
+/// The pause before the first re-attach; the second waits twice as long, and so on.
+const REATTACH_BACKOFF: Duration = Duration::from_millis(500);
 
 /// What one `rex` call produced. Output beyond the cap keeps its tail.
 #[derive(Debug, Default)]
@@ -125,6 +132,22 @@ pub fn sessions_with_label(json: &str, label: &str) -> Option<Vec<String>> {
             .map(String::from)
             .collect(),
     )
+}
+
+/// Whether `rex ls --json` output lists the session `id`. `None` if it cannot be read.
+pub fn session_listed(json: &str, id: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let list = v.get("sessions")?.as_array()?;
+    let is_it = |s: &serde_json::Value| s.get("session_id").and_then(|i| i.as_str()) == Some(id);
+    Some(valid_session_id(id) && list.iter().any(is_it))
+}
+
+/// Whether a `wait` that ended in `outcome` is worth attaching again. Only a lost connection is:
+/// every other outcome is an answer about the command.
+fn should_reattach(outcome: &Outcome, reattached: u32, remaining: Duration) -> bool {
+    matches!(outcome, Outcome::Transport(_))
+        && reattached < MAX_REATTACH
+        && remaining >= Duration::from_secs(1)
 }
 
 /// Rex takes durations like `60s`; whole seconds, at least one.
@@ -295,9 +318,52 @@ impl RexClient {
         self.call(Some(host), self.call_timeout, sub).await
     }
 
+    /// Wait up to `limit` for the command to exit, riding out a dropped connection. The command
+    /// runs on the host whether or not anyone is waiting, so attaching again never re-runs it.
+    /// A host that does not answer, or no longer lists the session, gets no further tries and
+    /// the failed `Output` is returned as it came.
+    pub async fn wait(
+        &self,
+        host: &str,
+        session: &str,
+        block: &str,
+        limit: Duration,
+    ) -> Result<Output> {
+        let deadline = Instant::now() + limit;
+        let mut remaining = limit;
+        let mut reattached = 0;
+        loop {
+            let out = self.wait_once(host, session, block, remaining).await?;
+            if out.guard_expired {
+                return Ok(out);
+            }
+            let outcome = classify(&out.stdout_text(), &out.stderr, out.code);
+            remaining = deadline.saturating_duration_since(Instant::now());
+            if !should_reattach(&outcome, reattached, remaining) {
+                return Ok(out);
+            }
+            reattached += 1;
+            tokio::time::sleep(REATTACH_BACKOFF * reattached).await;
+            if !self.still_listed(host, session).await {
+                return Ok(out);
+            }
+            // The host is back, so ask even if the probe used up the time: `rex_duration` asks
+            // for at least a second, and the answer is then an exit code or a timeout.
+            remaining = deadline.saturating_duration_since(Instant::now());
+        }
+    }
+
+    /// Whether the host answers and still has the session. Bounded by `call_timeout`.
+    async fn still_listed(&self, host: &str, session: &str) -> bool {
+        match self.sessions(host).await {
+            Ok(o) if o.success() => session_listed(&o.stdout_text(), session) == Some(true),
+            _ => false,
+        }
+    }
+
     /// `rex -S H wait -s S B --for T --json` (l.6763). Streaming, so the connection
     /// timeout is widened past `--for`; the guard bounds a hung process.
-    pub async fn wait(
+    async fn wait_once(
         &self,
         host: &str,
         session: &str,
@@ -587,6 +653,62 @@ mod tests {
         );
         assert_eq!(sessions_with_label("nope", "mine"), None);
         assert_eq!(sessions_with_label("{}", "mine"), None);
+    }
+
+    #[test]
+    fn a_session_is_listed_only_under_its_exact_id() {
+        let json = r#"{"sessions":[{"label":"x"},{"session_id":"session:a1","label":"mine"}]}"#;
+        assert_eq!(session_listed(json, "session:a1"), Some(true));
+        assert_eq!(session_listed(json, "session:a"), Some(false));
+        assert_eq!(session_listed(json, "session:b2"), Some(false));
+        assert_eq!(
+            session_listed(r#"{"sessions":[]}"#, "session:a1"),
+            Some(false)
+        );
+        for unreadable in ["", "nope", "{}", "[]", r#"{"sessions":{}}"#] {
+            assert_eq!(
+                session_listed(unreadable, "session:a1"),
+                None,
+                "{unreadable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hostile_session_id_is_never_listed() {
+        for bad in ["--version", "", "session:", "session:a b"] {
+            let json = serde_json::json!({"sessions": [{"session_id": bad}]}).to_string();
+            assert_eq!(session_listed(&json, bad), Some(false), "{bad:?}");
+        }
+        let not_text = r#"{"sessions":[{"session_id":7},{"session_id":null},"session:a1"]}"#;
+        assert_eq!(session_listed(not_text, "session:a1"), Some(false));
+    }
+
+    #[test]
+    fn only_a_lost_connection_is_attached_again() {
+        let minute = Duration::from_secs(60);
+        let lost = Outcome::Transport("connection reset by peer".into());
+        assert!(should_reattach(&lost, 0, minute));
+        for answer in [
+            Outcome::Exited(0),
+            Outcome::Exited(1),
+            Outcome::Exited(-1),
+            Outcome::Timeout,
+            Outcome::Closed,
+        ] {
+            assert!(!should_reattach(&answer, 0, minute), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn re_attaching_stops_at_the_limit_and_near_the_deadline() {
+        let minute = Duration::from_secs(60);
+        let lost = Outcome::Transport("connection reset by peer".into());
+        assert!(should_reattach(&lost, MAX_REATTACH - 1, minute));
+        assert!(!should_reattach(&lost, MAX_REATTACH, minute));
+        assert!(should_reattach(&lost, 0, Duration::from_secs(1)));
+        assert!(!should_reattach(&lost, 0, Duration::from_millis(999)));
+        assert!(!should_reattach(&lost, 0, Duration::ZERO));
     }
 
     #[tokio::test]
