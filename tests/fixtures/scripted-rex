@@ -29,10 +29,15 @@ default_call() {
     hosts-list) cat "$dir/list.json" ;;
     hosts-check) cat "$dir/check.json" ;;
     new)
-      mkdir -p "$dir/sessions" "$dir/seq" "$dir/staging"
+      mkdir -p "$dir/sessions" "$dir/ids" "$dir/staging"
+      # Claim an id with the shell's own exclusive create (`set -C`), not with `mkdir`: the
+      # uutils one (Ubuntu 26.04) can succeed for two callers at once, and two hosts then
+      # share a session. Claims are never dropped, so an id is not reused after a kill.
       n=1
-      while ! mkdir "$dir/seq/$(printf '%08d' "$n")" 2>/dev/null; do n=$((n + 1)); done
-      id=$(printf '%08d' "$n")
+      while id=$(printf '%08d' "$n"); ! (set -C; : > "$dir/ids/$id") 2>/dev/null; do
+        n=$((n + 1))
+      done
+      # Publish the session with its label already in place, so a reader never sees it half made.
       stage="$dir/staging/$$.$id"
       mkdir "$stage"
       printf '%s' "$2" > "$stage/label"
