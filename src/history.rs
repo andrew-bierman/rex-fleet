@@ -338,6 +338,20 @@ impl History {
         Ok(loaded)
     }
 
+    /// Every run with a record made at `since_ms` or later. Events are filed by their own day,
+    /// so older files are not read; a run that began earlier may come without its start.
+    pub fn since(&self, since_ms: u64) -> Result<Loaded> {
+        let oldest = first_day(since_ms);
+        let mut loaded = Loaded::default();
+        for (date, path) in self.day_files()? {
+            if oldest.is_some_and(|o| date < o) {
+                break;
+            }
+            loaded.read(&path, None)?;
+        }
+        Ok(loaded)
+    }
+
     /// The run named by `wanted`: `latest`, a run id, or the start of exactly one id.
     pub fn find(&self, wanted: &str) -> Result<(Run, usize), Pick> {
         let shown = crate::sanitize::clean_line(wanted);

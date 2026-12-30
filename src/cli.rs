@@ -86,6 +86,10 @@ pub struct RunArgs {
     #[arg(long, value_name = "SELECTORS")]
     pub hosts: Option<String>,
 
+    /// Skip hosts whose newest result in the last DURATION was failed, unreachable or timeout
+    #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
+    pub skip_recent: Option<Duration>,
+
     /// How long to wait for the command on each host
     #[arg(long, default_value = "60s", value_parser = parse_duration, value_name = "DURATION")]
     pub timeout: Duration,
