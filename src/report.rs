@@ -36,6 +36,8 @@ pub struct PlanView<'a> {
     pub timeout_s: u64,
     pub check_timeout_s: u64,
     pub parallel: usize,
+    /// How many of the hosts that will run go first; fewer than all of them.
+    pub canary: Option<usize>,
     pub max_output: u64,
     pub keep_panes: bool,
     pub hosts: &'a [Planned],
@@ -161,10 +163,14 @@ pub fn tail_slice(text: &str, max_lines: usize) -> (&str, usize) {
     (text, 0)
 }
 
-fn write_host_lines(out: &mut String, hosts: &[Planned]) {
+fn write_host_lines(out: &mut String, hosts: &[Planned], mut canaries: usize) {
     for h in hosts {
         let label = clean_line_cow(&h.label);
         match &h.disposition {
+            Disposition::Run if canaries > 0 => {
+                canaries -= 1;
+                let _ = writeln!(out, "  {label:<24} will run first (canary)");
+            }
             Disposition::Run => {
                 let _ = writeln!(out, "  {label:<24} will run");
             }
@@ -231,8 +237,15 @@ fn write_plan(out: &mut String, p: &PlanView) {
         .iter()
         .filter(|h| matches!(h.disposition, Disposition::Run))
         .count();
+    if let Some(n) = p.canary {
+        let _ = writeln!(
+            out,
+            "canary:  {n} first; the other {} only if every canary finishes ok",
+            run - n
+        );
+    }
     let _ = writeln!(out, "hosts ({} selected, {run} will run):", p.hosts.len());
-    write_host_lines(out, p.hosts);
+    write_host_lines(out, p.hosts, p.canary.unwrap_or(0));
 }
 
 pub fn render_plan(p: &PlanView) -> String {
@@ -475,6 +488,7 @@ mod tests {
             timeout_s: 60,
             check_timeout_s: 5,
             parallel: 8,
+            canary: None,
             max_output: 1 << 20,
             keep_panes: false,
             hosts: &hosts,

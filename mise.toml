@@ -22,7 +22,7 @@ mv -f "$bin_dir/.fleet.new" "$bin_dir/fleet"
 
 [tasks.test]
 description = "Unit, CLI, docs and stub end-to-end tests (no Rex server needed)"
-run = "mkdir -p \"$TMPDIR\" && cargo test --locked --lib --bins --test cli --test docs --test safety --test stub_e2e --test history"
+run = "mkdir -p \"$TMPDIR\" && cargo test --locked --lib --bins --test cli --test docs --test safety --test stub_e2e --test canary --test history"
 
 [tasks."test:e2e"]
 description = "End-to-end tests against throwaway local Rex servers (needs rex on PATH)"

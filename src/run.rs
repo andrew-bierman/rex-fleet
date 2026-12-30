@@ -12,9 +12,10 @@ use serde::Serialize;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
+use crate::canary::fan_out_after_canary;
 use crate::classify::describe;
 use crate::cli::RunArgs;
-use crate::exec::{Ctx, Registry, fan_out, manual_cleanup};
+use crate::exec::{Ctx, Registry, manual_cleanup};
 use crate::history::History;
 use crate::hosts::{self, HostEntry, Reach};
 use crate::recent::{self, Failure};
@@ -182,6 +183,12 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let planned = planned?;
     let any_listed = planned.is_some();
     let planned = planned.unwrap_or_default();
+    // With no host left to hold back there is no canary, only the run.
+    let runnable = planned
+        .iter()
+        .filter(|p| matches!(p.disposition, Disposition::Run))
+        .count();
+    let canary = args.canary.map(usize::from).filter(|n| *n < runnable);
     let view = PlanView {
         argv: &prepared.argv,
         wrapped: prepared.wrapped,
@@ -189,6 +196,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         timeout_s: whole_secs(args.timeout),
         check_timeout_s: whole_secs(args.check_timeout),
         parallel: usize::from(args.parallel),
+        canary,
         max_output: args.max_output as u64,
         keep_panes: args.keep_panes,
         hosts: &planned,
@@ -203,6 +211,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
             timeout_ms: millis(args.timeout),
             check_timeout_ms: millis(args.check_timeout),
             parallel: usize::from(args.parallel),
+            canary,
             max_output: args.max_output,
             keep_panes: args.keep_panes,
             secret_warnings: &secret_hits,
@@ -350,9 +359,10 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         .map(|(i, _)| i)
         .collect();
     let hosts: Vec<String> = to_run.iter().map(|p| p.real.clone()).collect();
-    let ran = fan_out(
+    let ran = fan_out_after_canary(
         ctx.clone(),
         &hosts,
+        canary.unwrap_or(0),
         usize::from(args.parallel),
         &mut |r: &HostResult| recorder.host_event(r),
     )
@@ -642,7 +652,7 @@ fn sighup_is_ignored() -> bool {
 
 /// Like `err`, but gives up after a second: a paused terminal or a full pipe can block a write
 /// for good, and that must not keep a signal from stopping the run.
-async fn err_briefly(text: String) {
+pub(crate) async fn err_briefly(text: String) {
     let print = tokio::task::spawn_blocking(move || err(&text));
     let _ = tokio::time::timeout(Duration::from_secs(1), print).await;
 }

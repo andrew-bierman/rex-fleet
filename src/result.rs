@@ -35,6 +35,8 @@ pub enum ErrorKind {
     DuplicateLabel,
     /// Left out by `--skip-recent`.
     RecentFailure,
+    /// Held back by `--canary`: a host that ran first did not finish ok.
+    CanaryFailed,
     Transport,
     Protocol,
     Cap,

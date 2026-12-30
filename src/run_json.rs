@@ -23,6 +23,7 @@ pub struct Plan<'a> {
     pub timeout_ms: u64,
     pub check_timeout_ms: u64,
     pub parallel: usize,
+    pub canary: Option<usize>,
     pub max_output: usize,
     pub keep_panes: bool,
     pub secret_warnings: &'a [String],
@@ -30,6 +31,7 @@ pub struct Plan<'a> {
 }
 
 pub fn plan(p: &Plan) -> Value {
+    let mut canaries = p.canary.unwrap_or(0);
     let hosts: Vec<Value> = p
         .hosts
         .iter()
@@ -39,9 +41,12 @@ pub fn plan(p: &Plan) -> Value {
                 Disposition::Unreachable { kind, detail } => ("unreachable", Some((kind, detail))),
                 Disposition::Skipped { kind, detail } => ("skipped", Some((kind, detail))),
             };
+            let canary = action == "run" && canaries > 0;
+            canaries -= usize::from(canary);
             json!({
                 "host": h.label,
                 "action": action,
+                "canary": canary,
                 "error": why.map(|(_, detail)| detail),
                 "error_kind": why.map(|(kind, _)| kind),
             })
@@ -56,6 +61,7 @@ pub fn plan(p: &Plan) -> Value {
         "timeout_ms": p.timeout_ms,
         "check_timeout_ms": p.check_timeout_ms,
         "parallel": p.parallel,
+        "canary": p.canary,
         "max_output": p.max_output,
         "keep_panes": p.keep_panes,
         "secret_warnings": p.secret_warnings,

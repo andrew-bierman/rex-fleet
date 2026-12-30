@@ -144,6 +144,10 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..=256), value_name = "N")]
     pub parallel: u16,
 
+    /// Run on the first N reachable hosts, and on the others only if all of those finish ok
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..), value_name = "N")]
+    pub canary: Option<u16>,
+
     /// Most output kept per host; the tail is kept
     #[arg(long, default_value = "1MiB", value_parser = parse_bytes, value_name = "SIZE")]
     pub max_output: usize,
