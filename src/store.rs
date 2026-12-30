@@ -55,15 +55,17 @@ impl Store {
     }
 
     pub fn append<T: Serialize>(&self, ts_ms: u64, record: &T) -> Result<()> {
-        // Fast path: serialize directly without allocating a `serde_json::Value` DOM when the
-        // line already fits within `MAX_LINE_BYTES` (the common case for >99% of records).
-        let mut line = serde_json::to_string(record)?;
+        // Fast path: serialize directly into a pre-sized byte buffer without allocating a
+        // `serde_json::Value` DOM when the line already fits within `MAX_LINE_BYTES`.
+        let mut line = Vec::with_capacity(512);
+        serde_json::to_writer(&mut line, record)?;
         if line.len() >= MAX_LINE_BYTES {
             let mut value = serde_json::to_value(record)?;
             fit_to_limit(&mut value, MAX_LINE_BYTES - 1)?;
-            line = serde_json::to_string(&value)?;
+            line.clear();
+            serde_json::to_writer(&mut line, &value)?;
         }
-        line.push('\n');
+        line.push(b'\n');
         if line.len() > MAX_LINE_BYTES {
             bail!(
                 "record is {} bytes after trimming, over {MAX_LINE_BYTES}",
@@ -78,15 +80,17 @@ impl Store {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
+        let locked = file.lock().is_ok();
+        let meta = file.metadata()?;
         // `mode` only applies when the file is created; an existing one may be looser.
-        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        if meta.permissions().mode() & 0o077 != 0 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("making {} private", path.display()))?;
         }
         // A write cut short by a full disk leaves half a line. Terminate that fragment under
         // the lock before appending our record so the fragment cannot swallow this record and
         // the record write itself still stays within `MAX_LINE_BYTES`.
-        if file.lock().is_ok() && file.metadata()?.len() > 0 {
+        if locked && meta.len() > 0 {
             let mut last = [0u8];
             file.seek(SeekFrom::End(-1))?;
             file.read_exact(&mut last)?;
@@ -94,7 +98,7 @@ impl Store {
                 file.write_all(b"\n")?;
             }
         }
-        let written = file.write(line.as_bytes())?;
+        let written = file.write(&line)?;
         if written != line.len() {
             bail!(
                 "short write to {} ({written} of {} bytes)",
@@ -139,6 +143,17 @@ impl Store {
 /// bits (`mode` only applies on creation). Parents, including the state dir itself,
 /// may be the user's own directory and are left as found.
 fn mkdir_private(path: &Path) -> Result<()> {
+    // Fast path: once a directory already exists (e.g. `out/<run_id>` after host #1), avoid
+    // walking every parent component in `DirBuilder::recursive(true)`.
+    if let Ok(meta) = fs::metadata(path)
+        && meta.is_dir()
+    {
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("making {} private", path.display()))?;
+        }
+        return Ok(());
+    }
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)

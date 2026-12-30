@@ -6,6 +6,11 @@
 //! exited 1 from a wait that timed out. The stdout JSON can: it is printed only when
 //! the child's exit status is known (OBSERVED, rex 0.1.0-preview.22).
 
+use std::borrow::Cow;
+
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
 use crate::sanitize::{clean_line, truncate_chars};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,10 +57,17 @@ pub fn is_cap_error(stderr: &str) -> bool {
 pub fn describe(stderr: &str, code: Option<i32>) -> String {
     // Cleaned first: a line of nothing but escape sequences is blank, and a colour reset after
     // a colon would hide that the reason follows.
-    let mut lines = stderr
-        .lines()
-        .map(|l| clean_line(l.trim()).trim().to_string())
-        .filter(|l| !l.is_empty());
+    let mut lines = stderr.lines().filter_map(|l| {
+        let cleaned = clean_line(l.trim());
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == cleaned.len() {
+            Some(cleaned)
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
     let text = match (lines.next(), code) {
         // `host "x" could not be reached:` puts the reason on the next line (OBSERVED, rex 1.0.1).
         (Some(line), _) if line.ends_with(':') => match lines.next() {
@@ -66,7 +78,11 @@ pub fn describe(stderr: &str, code: Option<i32>) -> String {
         (None, Some(c)) => format!("rex exited with status {c} and no message"),
         (None, None) => "rex did not exit on its own".to_string(),
     };
-    truncate_chars(&text, 300)
+    if text.len() <= 300 {
+        text
+    } else {
+        truncate_chars(&text, 300)
+    }
 }
 
 fn exit_code_in(stdout: &str) -> Option<i32> {
@@ -76,27 +92,155 @@ fn exit_code_in(stdout: &str) -> Option<i32> {
 /// Why a command ended without an exit code of its own, such as `signal: killed`, which rex
 /// reports beside `exit_code: -1` (OBSERVED, rex 1.0.1).
 pub fn abnormal_exit(stdout: &str) -> Option<String> {
-    let (code, v) = exit_payload(stdout)?;
-    let why = v.get("error")?.as_str()?.trim();
+    let (code, error) = exit_payload(stdout)?;
+    let error = error?;
+    let why = error.trim();
     (code < 0 && !why.is_empty()).then(|| why.to_string())
 }
 
-fn exit_payload(stdout: &str) -> Option<(i32, serde_json::Value)> {
+struct OptI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for OptI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptI64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptI64(Some(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptI64(i64::try_from(v).ok()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptI64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptStr<'a>(Option<Cow<'a, str>>);
+
+impl<'de> Deserialize<'de> for OptStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v))))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ExitPayload<'a> {
+    exit_code: Option<i64>,
+    error: Option<Cow<'a, str>>,
+}
+
+impl<'de> Deserialize<'de> for ExitPayload<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PayloadVisitor;
+        impl<'de> Visitor<'de> for PayloadVisitor {
+            type Value = ExitPayload<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut exit_code = None;
+                let mut error = None;
+                while let Some(key) = map.next_key::<OptStr<'de>>()? {
+                    match key.0.as_deref() {
+                        Some("exit_code") => exit_code = map.next_value::<OptI64>()?.0,
+                        Some("error") => error = map.next_value::<OptStr<'de>>()?.0,
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(ExitPayload { exit_code, error })
+            }
+        }
+        deserializer.deserialize_map(PayloadVisitor)
+    }
+}
+
+fn parse_exit_payload(s: &str) -> Option<(i32, Option<Cow<'_, str>>)> {
+    let payload: ExitPayload<'_> = serde_json::from_str(s).ok()?;
+    let code = i32::try_from(payload.exit_code?).ok()?;
+    Some((code, payload.error))
+}
+
+fn exit_payload(stdout: &str) -> Option<(i32, Option<Cow<'_, str>>)> {
     let trimmed = stdout.trim();
     if !trimmed.contains('{') {
         return None;
     }
-    let parse = |s: &str| {
-        let v: serde_json::Value = serde_json::from_str(s).ok()?;
-        let code = i32::try_from(v.get("exit_code")?.as_i64()?).ok()?;
-        Some((code, v))
-    };
-    parse(trimmed).or_else(|| {
+    parse_exit_payload(trimmed).or_else(|| {
         trimmed
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .and_then(parse)
+            .and_then(parse_exit_payload)
     })
 }
 
@@ -268,5 +412,35 @@ mod tests {
             describe("\x1b[0m\n", Some(9)),
             "rex exited with status 9 and no message"
         );
+    }
+
+    #[test]
+    fn non_string_error_and_escaped_strings_parse_without_dom() {
+        assert_eq!(
+            classify(
+                r#"{"exit_code":1,"error":{"detail":"nested"},"extra":[1,2,3]}"#,
+                "",
+                Some(1)
+            ),
+            Outcome::Exited(1)
+        );
+        assert_eq!(
+            abnormal_exit(r#"{"exit_code":-1,"error":{"detail":"nested"}}"#),
+            None
+        );
+        assert_eq!(
+            abnormal_exit(r#"{"exit_code":-1,"error":"signal:\tkilled"}"#).as_deref(),
+            Some("signal:\tkilled")
+        );
+        assert_eq!(
+            classify(r#"{"exit_code":1.5}"#, "bad float", Some(1)),
+            Outcome::Transport("bad float".into())
+        );
+        assert_eq!(
+            classify(r#"{"exit_code":99999999999999}"#, "overflow", Some(1)),
+            Outcome::Transport("overflow".into())
+        );
+        let long = format!("Error: {}", "x".repeat(400));
+        assert_eq!(describe(&long, Some(1)).chars().count(), 300);
     }
 }
