@@ -119,6 +119,24 @@ impl Run {
         }
     }
 
+    /// Records are in the order hosts finished. Put them in the order the run listed them,
+    /// as its own summary did.
+    pub fn sort_as_selected(&mut self) {
+        let Some(start) = &self.start else { return };
+        let place: std::collections::HashMap<&str, usize> = start
+            .hosts_selected
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (h.as_str(), i))
+            .collect();
+        self.hosts.sort_by_key(|h| {
+            place
+                .get(h.result.host.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
+
     /// Selected hosts with no result: not finished yet, or lost with a killed fleet.
     pub fn without_result(&self) -> Vec<&str> {
         let done: std::collections::HashSet<&str> =
