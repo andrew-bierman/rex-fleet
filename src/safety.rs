@@ -1,5 +1,6 @@
 //! Guard rails that apply before anything runs anywhere.
 
+use std::borrow::Cow;
 use std::io::{BufRead, IsTerminal};
 use std::sync::LazyLock;
 
@@ -68,15 +69,11 @@ static KNOWN_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]*:([^/\s@]*)@").expect("static regex")
 });
-static LONG_BLOB: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+=_-]{32,}$").expect("static regex"));
 // Long arguments that are names: a UUID, or plain words and numbers joined by dashes.
 static LONG_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|(?:[a-z]+|[0-9]{1,8})(?:[-_](?:[a-z]+|[0-9]{1,8})){2,})$")
         .expect("static regex")
 });
-static COMMIT_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("static regex"));
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     s.as_bytes()
@@ -200,21 +197,48 @@ fn is_shell_expansion(value: &str) -> bool {
 
 /// Whether a URL in `arg` carries a password that is not read on the host.
 fn has_url_password(arg: &str) -> bool {
-    URL_USERINFO
-        .captures(arg)
-        .is_some_and(|caps| !caps[1].is_empty() && !is_shell_expansion(&caps[1]))
+    arg.contains("://")
+        && arg.contains('@')
+        && URL_USERINFO
+            .captures(arg)
+            .is_some_and(|caps| !caps[1].is_empty() && !is_shell_expansion(&caps[1]))
 }
 
 fn after_scheme(value: &str) -> &str {
+    let rest = value
+        .strip_prefix('"')
+        .or_else(|| value.strip_prefix('\''))
+        .unwrap_or(value);
+    if rest.len() < 6 || !matches!(rest.as_bytes()[0], b'b' | b'B' | b't' | b'T') {
+        return value;
+    }
     AUTH_SCHEME
         .find(value)
         .map_or(value, |scheme| &value[scheme.end()..])
 }
 
 fn has_bearer_token(arg: &str) -> bool {
-    BEARER
-        .captures_iter(arg)
-        .any(|caps| !is_shell_expansion(&caps[1]))
+    arg.len() >= 15
+        && contains_ignore_ascii_case(arg, "bearer")
+        && BEARER
+            .captures_iter(arg)
+            .any(|caps| !is_shell_expansion(&caps[1]))
+}
+
+fn has_known_token(arg: &str) -> bool {
+    arg.len() >= 15
+        && (arg.contains("gh")
+            || arg.contains("github_pat_")
+            || arg.contains("xox")
+            || arg.contains("sk-")
+            || arg.contains("AKIA")
+            || arg.contains("eyJ")
+            || arg.contains("npm_")
+            || arg.contains("glpat-")
+            || arg.contains("tskey-")
+            || arg.contains("AIza")
+            || arg.contains("-----BEGIN "))
+        && KNOWN_TOKEN.is_match(arg)
 }
 
 /// A secret-looking flag whose value, if it has one, is carried here and not read on the host.
@@ -260,14 +284,17 @@ fn is_password_operand(words: &[String], i: usize) -> bool {
     };
     let literal = |v: &str| !v.is_empty() && !is_shell_expansion(v);
     let has_password = |value: &str| value.split_once(':').is_some_and(|(_, pw)| literal(pw));
-    let separate_value = prev == "--user"
-        || prev == "--proxy-user"
-        || CURL_USER.captures(prev).is_some_and(|c| c[1].is_empty());
-    // `-uuser:password` and `--user=user:password` carry it in the same word.
-    let attached_value = CURL_USER
-        .captures(word)
-        .is_some_and(|c| has_password(&c[1]));
-    let user_password = (separate_value && has_password(word) || attached_value) && runs(&["curl"]);
+    let user_password = runs(&["curl"])
+        && ((prev == "--user"
+            || prev == "--proxy-user"
+            || (prev.starts_with('-')
+                && CURL_USER.captures(prev).is_some_and(|c| c[1].is_empty())))
+            && has_password(word)
+            || (word.starts_with('-')
+                && word.contains(':')
+                && CURL_USER
+                    .captures(word)
+                    .is_some_and(|c| has_password(&c[1]))));
     // `docker login -p PW`; `docker run -p 8080:80` publishes a port.
     let login = runs(&["docker", "podman", "nerdctl", "buildah"])
         && before.iter().any(|w| w == "login")
@@ -285,6 +312,9 @@ fn is_password_operand(words: &[String], i: usize) -> bool {
 }
 
 fn has_secret_assignment(arg: &str) -> bool {
+    if !arg.as_bytes().iter().any(|&b| b == b'=' || b == b':') {
+        return false;
+    }
     let mut at = 0;
     while let Some(caps) = SECRET_ASSIGN.captures_at(arg, at) {
         let (keyword, value) = (caps.get(1).expect("group 1"), caps.get(4).expect("group 4"));
@@ -314,32 +344,55 @@ fn has_secret_assignment(arg: &str) -> bool {
         }
         at = keyword.start() + 1;
     }
-    SHORT_ASSIGN.captures_iter(arg).any(|caps| {
-        let value = caps.get(1).expect("group 1");
-        !is_harmless_value("", &arg[value.start()..])
-    })
+    arg.contains('=')
+        && arg.contains('_')
+        && SHORT_ASSIGN.captures_iter(arg).any(|caps| {
+            let value = caps.get(1).expect("group 1");
+            !is_harmless_value("", &arg[value.start()..])
+        })
 }
 
 fn is_secret_flag(arg: &str) -> bool {
-    // `ffmpeg -pass 1` counts passes.
-    arg != "-pass"
+    // `ffmpeg -pass 1` counts passes. Shortest match is `-pass` or `-auth` (5 bytes).
+    arg.starts_with('-')
+        && arg.len() >= 5
+        && arg != "-pass"
         && SECRET_FLAG
             .captures(arg)
             .is_some_and(|caps| caps.get(1).is_none())
 }
 
 fn is_long_blob(arg: &str) -> bool {
-    LONG_BLOB.is_match(arg)
-        && !LONG_NAME.is_match(arg)
-        && !COMMIT_ID.is_match(arg)
-        && arg.chars().any(|c| c.is_ascii_digit())
-        && arg.chars().any(|c| c.is_ascii_alphabetic())
+    if arg.len() < 32 {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_alpha = false;
+    let mut all_lower_hex = arg.len() == 40;
+    for &b in arg.as_bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b.is_ascii_alphabetic() {
+            has_alpha = true;
+            if !(b'a'..=b'f').contains(&b) {
+                all_lower_hex = false;
+            }
+        } else if matches!(b, b'+' | b'=' | b'_' | b'-') {
+            all_lower_hex = false;
+        } else {
+            return false;
+        }
+    }
+    has_digit && has_alpha && !all_lower_hex && !LONG_NAME.is_match(arg)
 }
 
 /// `script` with a `;` after each newline that ends a command. Splitting into words drops the
 /// newline, and the next line would then read as more arguments of the command before it. A
 /// quoted or escaped newline ends nothing, and quotes in a comment quote nothing.
-fn mark_line_ends(script: &str) -> String {
+fn mark_line_ends(script: &str) -> Cow<'_, str> {
+    if !script.contains('\n') {
+        return Cow::Borrowed(script);
+    }
     let mut out = String::with_capacity(script.len());
     let mut quote = None;
     let mut comment = false;
@@ -361,7 +414,7 @@ fn mark_line_ends(script: &str) -> String {
         }
         word_start = quote.is_none() && c.is_whitespace();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// What a script-like argument (one that contains whitespace) carries among its words. The
@@ -442,7 +495,7 @@ fn classify_secret_arg(argv: &[String], i: usize) -> Option<SecretReason> {
         Some(SecretReason::Flag)
     } else if has_bearer_token(arg) {
         Some(SecretReason::Bearer)
-    } else if KNOWN_TOKEN.is_match(arg) {
+    } else if has_known_token(arg) {
         Some(SecretReason::KnownToken)
     } else if has_url_password(arg) {
         Some(SecretReason::UrlPassword)
@@ -957,5 +1010,22 @@ mod tests {
             assert_eq!(redact(&ok), ok, "{ok:?}");
         }
         assert!(!secret_hits(&v(&["x", "--password", "hunter2"])).is_empty());
+    }
+
+    #[test]
+    fn prefilter_boundaries_preserve_every_secret_detector() {
+        for bad in [
+            // Shortest possible secret flag (`-auth`, 5 bytes).
+            v(&["x", "-auth", "hunter2"]),
+            // Shortest possible bearer match (15 bytes: `bearer ` + 8 chars).
+            v(&["curl", "-H", "bearer 12345678"]),
+            // Google API key branch of KNOWN_TOKEN.
+            v(&["x", "AIza0123456789abcdef0123456789abcdef012"]),
+            // Uppercase 40-hex is not a lowercase git commit id.
+            v(&["x", "4BE8542D0C1E7A9F3B2C6D8E5F4A1B0C9D8E7F6A"]),
+        ] {
+            assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
+        }
+        assert!(secret_hits(&v(&["curl", "-H", "bearer 1234567"])).is_empty());
     }
 }

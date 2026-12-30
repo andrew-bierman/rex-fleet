@@ -5,16 +5,21 @@ use std::fmt::Write as _;
 /// A host label is used as a `-S` value and a filename, so it must be plain.
 /// Rex labels are at most 64 characters (Rex docs, `rex api describe hosts.list`, `label`).
 pub fn valid_label(label: &str) -> bool {
-    let mut chars = label.chars();
-    let Some(first) = chars.next() else {
+    let bytes = label.as_bytes();
+    let Some(&first) = bytes.first() else {
         return false;
     };
-    label.len() <= 63
+    bytes.len() <= 63
         && first.is_ascii_alphanumeric()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub fn display_label(label: &str) -> String {
+    if valid_label(label) {
+        return label.to_string();
+    }
     let cleaned: String = clean_line(label)
         .chars()
         .map(|c| {
