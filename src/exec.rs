@@ -23,16 +23,16 @@ use progress::Progress;
 /// How often a run that is still waiting says which hosts it waits for.
 const HEARTBEAT: Duration = Duration::from_secs(15);
 
-/// Sessions this run created and still owes a kill: session id to host.
+/// Sessions this run created and still owes a kill: `(host, session id)`.
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<RegistryInner>>);
 
 #[derive(Default)]
 struct RegistryInner {
-    live: BTreeMap<String, String>,
-    /// Every id this run was ever given, so orphan recovery never touches a session of ours
-    /// that was deliberately kept (`--keep-panes`).
-    seen: BTreeSet<String>,
+    live: BTreeSet<(String, String)>,
+    /// Every `(host, session id)` this run was ever given, so orphan recovery never touches a
+    /// session of ours that was deliberately kept (`--keep-panes`).
+    seen: BTreeSet<(String, String)>,
     /// Hosts with a `new` in flight, and its session label: a session may exist there that has
     /// no id here yet.
     creating: BTreeMap<String, String>,
@@ -58,21 +58,30 @@ impl Registry {
     /// Live sessions as (session, host) and creates in flight as (host, label), read together
     /// so a `new` that returns right now is in one of them.
     pub fn owed(&self) -> (Pairs, Pairs) {
-        let pairs =
-            |m: &BTreeMap<String, String>| m.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
         let g = self.inner();
-        (pairs(&g.live), pairs(&g.creating))
+        let live = g
+            .live
+            .iter()
+            .map(|(host, session)| (session.clone(), host.clone()))
+            .collect();
+        let creating = g
+            .creating
+            .iter()
+            .map(|(a, b)| (a.clone(), b.clone()))
+            .collect();
+        (live, creating)
     }
-    pub fn add(&self, session: &str, host: &str) {
+    pub fn add(&self, host: &str, session: &str) {
+        let key = (host.into(), session.into());
         let mut g = self.inner();
-        g.live.insert(session.into(), host.into());
-        g.seen.insert(session.into());
+        g.live.insert(key.clone());
+        g.seen.insert(key);
     }
-    pub fn remove(&self, session: &str) {
-        self.inner().live.remove(session);
+    pub fn remove(&self, host: &str, session: &str) {
+        self.inner().live.remove(&(host.into(), session.into()));
     }
-    pub fn is_known(&self, session: &str) -> bool {
-        self.inner().seen.contains(session)
+    pub fn is_known(&self, host: &str, session: &str) -> bool {
+        self.inner().seen.contains(&(host.into(), session.into()))
     }
 }
 
@@ -112,7 +121,7 @@ fn interrupted(host: &str, state: State) -> HostResult {
 async fn kill_session(ctx: &Ctx, host: &str, session: &str) -> Result<(), String> {
     match ctx.rex.kill(host, session).await {
         Ok(o) if o.success() || o.code == Some(3) => {
-            ctx.registry.remove(session);
+            ctx.registry.remove(host, session);
             Ok(())
         }
         Ok(o) if o.guard_expired => Err("rex kill did not finish in time".into()),
@@ -172,7 +181,7 @@ async fn recover_orphans(ctx: &Ctx, host: &str, label: &str, cut_off: bool, res:
     };
     let found: Vec<String> = found
         .into_iter()
-        .filter(|id| !ctx.registry.is_known(id))
+        .filter(|id| !ctx.registry.is_known(host, id))
         .collect();
     // No answer in time is not a refusal: the server can still be creating the session.
     if cut_off && found.is_empty() {
@@ -240,7 +249,7 @@ async fn run_host_inner(ctx: &Ctx, host: &str, label: &str) -> HostResult {
             return res.with_error(ErrorKind::Protocol, format!("{e:#}"));
         }
     };
-    ctx.registry.add(&session.session_id, host);
+    ctx.registry.add(host, &session.session_id);
     ctx.registry.created(host);
     res.session = Some(session.session_id.clone());
     let Some(block) = session.block_id().map(String::from) else {
@@ -313,7 +322,7 @@ async fn run_host_inner(ctx: &Ctx, host: &str, label: &str) -> HostResult {
         let kill = kill_with_retry(ctx, host, &session.session_id).await;
         settle_kill(&mut res, kill);
     } else {
-        ctx.registry.remove(&session.session_id);
+        ctx.registry.remove(host, &session.session_id);
     }
     res
 }
@@ -382,8 +391,11 @@ pub fn cap_lossy_text(mut text: String, cap: usize) -> (String, bool) {
     (text, true)
 }
 
-/// Kill every session still registered. Returns how each kill went, by session id.
-pub async fn cleanup(ctx: &Arc<Ctx>, parallel: usize) -> HashMap<String, Result<(), String>> {
+/// Kill every session still registered. Returns how each kill went, by `(host, session id)`.
+pub async fn cleanup(
+    ctx: &Arc<Ctx>,
+    parallel: usize,
+) -> HashMap<(String, String), Result<(), String>> {
     let sem = Arc::new(Semaphore::new(parallel.max(1)));
     let mut set = JoinSet::new();
     for (session, host) in ctx.registry.owed().0 {
@@ -391,13 +403,13 @@ pub async fn cleanup(ctx: &Arc<Ctx>, parallel: usize) -> HashMap<String, Result<
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
             let kill = kill_with_retry(&ctx, &host, &session).await;
-            (session, kill)
+            ((host, session), kill)
         });
     }
     let mut kills = HashMap::new();
     while let Some(joined) = set.join_next().await {
-        if let Ok((session, kill)) = joined {
-            kills.insert(session, kill);
+        if let Ok((key, kill)) = joined {
+            kills.insert(key, kill);
         }
     }
     kills
@@ -477,7 +489,11 @@ pub async fn fan_out(
     // Always: this also catches a session whose task panicked or whose kill failed once.
     let mut kills = cleanup(&ctx, parallel).await;
     for (idx, mut res) in held {
-        if let Some(kill) = res.session.as_ref().and_then(|s| kills.remove(s)) {
+        if let Some(kill) = res
+            .session
+            .as_ref()
+            .and_then(|s| kills.remove(&(res.host.clone(), s.clone())))
+        {
             settle_kill(&mut res, kill);
         }
         on_done(&res);
@@ -523,7 +539,7 @@ mod tests {
     #[test]
     fn a_panic_while_holding_the_registry_does_not_stop_cleanup_from_seeing_sessions() {
         let reg = Registry::default();
-        reg.add("session:aa", "alpha");
+        reg.add("alpha", "session:aa");
         reg.creating("bravo", "fleet-x-2");
         let poisoner = reg.clone();
         let _ = std::thread::spawn(move || {
@@ -535,9 +551,33 @@ mod tests {
         let (live, creating) = reg.owed();
         assert_eq!(live, [("session:aa".to_string(), "alpha".to_string())]);
         assert_eq!(creating, [("bravo".to_string(), "fleet-x-2".to_string())]);
-        reg.remove("session:aa");
+        reg.remove("alpha", "session:aa");
         reg.created("bravo");
-        assert!(reg.is_known("session:aa"));
+        assert!(reg.is_known("alpha", "session:aa"));
+        assert!(!reg.is_known("bravo", "session:aa"));
         assert_eq!(reg.owed(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn two_hosts_with_the_same_session_id_are_both_tracked_and_removed_independently() {
+        let reg = Registry::default();
+        reg.add("alpha", "session:00000001");
+        reg.add("bravo", "session:00000001");
+        let (live, _) = reg.owed();
+        assert_eq!(
+            live,
+            [
+                ("session:00000001".to_string(), "alpha".to_string()),
+                ("session:00000001".to_string(), "bravo".to_string()),
+            ]
+        );
+        reg.remove("alpha", "session:00000001");
+        let (live, _) = reg.owed();
+        assert_eq!(
+            live,
+            [("session:00000001".to_string(), "bravo".to_string())]
+        );
+        assert!(reg.is_known("alpha", "session:00000001"));
+        assert!(reg.is_known("bravo", "session:00000001"));
     }
 }
