@@ -1,8 +1,8 @@
 //! `fleet run`: plan, confirm, fan out, clean up, report.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,7 @@ use crate::report::{
 };
 use crate::result::{Counts, ErrorKind, HostResult, State};
 use crate::rex::{EXPECTED_API_REVISION, RexClient, whole_secs};
+use crate::run_json;
 use crate::safety;
 use crate::sanitize::{clean_line, display_label, truncate_chars, valid_label};
 use crate::store::Store;
@@ -78,6 +79,15 @@ fn raise_open_file_limit() {
 
 fn out(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
+fn out_json(doc: &serde_json::Value) {
+    // `{:#}` is the pretty form, as `status` and `show` print.
+    out(&format!("{doc:#}\n"));
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// SIGINT, SIGTERM or SIGHUP before any session exists: there is nothing to clean up, but
@@ -168,7 +178,10 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let Some(planned) = early.or_interrupted(plan_hosts(&rex, &args)).await else {
         return interrupted_early();
     };
+    // `None`: Rex lists no hosts at all. An empty list: `--exclude` left none of them.
     let planned = planned?;
+    let any_listed = planned.is_some();
+    let planned = planned.unwrap_or_default();
     let view = PlanView {
         argv: &prepared.argv,
         wrapped: prepared.wrapped,
@@ -182,16 +195,43 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         secret_hits: &secret_hits,
     };
 
+    let dry_json = || {
+        out_json(&run_json::plan(&run_json::Plan {
+            cmd: &safety::redact(&prepared.argv),
+            wrapped: prepared.wrapped,
+            rex_version: rex_version.as_deref(),
+            timeout_ms: millis(args.timeout),
+            check_timeout_ms: millis(args.check_timeout),
+            parallel: usize::from(args.parallel),
+            max_output: args.max_output,
+            keep_panes: args.keep_panes,
+            secret_warnings: &secret_hits,
+            hosts: &planned,
+        }));
+    };
+
     if planned.is_empty() {
-        let msg = "Rex lists no hosts on this machine (`rex hosts list`), so there is nothing to run on.\n";
+        let msg = if any_listed {
+            "--exclude leaves no host to run on.\n"
+        } else {
+            "Rex lists no hosts on this machine (`rex hosts list`), so there is nothing to run on.\n"
+        };
         if args.dry {
-            out(msg);
+            if args.json {
+                dry_json();
+            } else {
+                out(msg);
+            }
             return Ok(0);
         }
         return Err(Fail::Usage(msg.trim().into()));
     }
     if args.dry {
-        out(&render_dry_run(&view));
+        if args.json {
+            dry_json();
+        } else {
+            out(&render_dry_run(&view));
+        }
         return Ok(0);
     }
 
@@ -202,13 +242,18 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let all_skipped = planned
         .iter()
         .all(|p| matches!(p.disposition, Disposition::Skipped { .. }));
-    err(&render_plan(&view));
+    let must_confirm = !to_run.is_empty() && !args.yes;
+    // With --json the plan is only worth printing when someone has to read it: to answer the
+    // prompt, or to see why nothing ran.
+    if !args.json || all_skipped || must_confirm {
+        err(&render_plan(&view));
+    }
     if all_skipped {
         return Err(Fail::Usage(
             "every selected host was skipped; nothing ran".into(),
         ));
     }
-    if !to_run.is_empty() && !args.yes {
+    if must_confirm {
         if !safety::stdin_is_terminal() {
             return Err(Fail::Usage(
                 "refusing to run without confirmation: stdin is not a terminal (pass --yes to confirm)".into(),
@@ -279,7 +324,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         cmd_trunc,
         hosts_selected: planned.iter().map(|p| p.label.clone()).collect(),
         parallel: usize::from(args.parallel),
-        timeout_ms: u64::try_from(args.timeout.as_millis()).unwrap_or(u64::MAX),
+        timeout_ms: millis(args.timeout),
         keep_panes: args.keep_panes,
         fleet_version: env!("CARGO_PKG_VERSION"),
         rex_version,
@@ -320,16 +365,30 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     let counts = Counts::of(&ordered);
     let interrupted = ctx.cancel.is_cancelled();
     let exit = if interrupted { 130 } else { counts.exit_code() };
+    let duration_ms = millis(started.elapsed());
     recorder.write(|common| RunFinish {
         common,
         kind: "run_finish",
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        duration_ms,
         counts,
         exit,
         interrupted,
     });
     // Printing can block for good (a paused pager), so from here one signal is enough to stop.
     finished.cancel();
+    if args.json {
+        out_json(&run_json::finished(&run_json::Finished {
+            run_id: &run_id,
+            state_dir: store.root(),
+            exit,
+            interrupted,
+            duration_ms,
+            counts: &counts,
+            results: &ordered,
+            tail: args.tail,
+        }));
+        return Ok(exit);
+    }
     out(&render_summary(
         &ordered,
         &counts,
@@ -340,7 +399,8 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     Ok(exit)
 }
 
-async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fail> {
+/// Every selected host and what will happen to it; `None` when Rex lists no hosts to select from.
+async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Option<Vec<Planned>>, Fail> {
     let listed = rex.hosts_list().await.map_err(Fail::Internal)?;
     if listed.guard_expired {
         return Err(Fail::Internal(anyhow!(
@@ -354,18 +414,23 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
         )));
     }
     let all = hosts::parse_hosts_list(&listed.stdout_text()).map_err(Fail::Internal)?;
-    let selected: Vec<HostEntry> = match &args.hosts {
-        None if all.is_empty() => return Ok(Vec::new()),
+    let excluded = match &args.exclude {
+        Some(raw) if !all.is_empty() => excluded_labels(&all, raw)?,
+        _ => HashSet::new(),
+    };
+    let mut selected: Vec<HostEntry> = match &args.hosts {
+        None if all.is_empty() => return Ok(None),
         None => all,
         Some(raw) => {
             let selectors = hosts::split_selectors(raw).map_err(|e| Fail::Usage(e.to_string()))?;
             hosts::select(&all, &selectors).map_err(|e| Fail::Usage(e.to_string()))?
         }
     };
+    selected.retain(|h| !excluded.contains(&h.label));
 
     // A label that repeats an earlier one, ignoring case (the reachability map is lowercased),
     // is skipped rather than merged into it.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let dup: Vec<bool> = selected
         .iter()
         .map(|h| !seen.insert(h.label.to_ascii_lowercase()))
@@ -382,7 +447,7 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
         .collect();
     let reach = reachability(rex, &valid, args).await;
 
-    Ok(selected
+    let planned = selected
         .into_iter()
         .zip(dup)
         .enumerate()
@@ -445,7 +510,19 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
                 disposition,
             }
         })
-        .collect())
+        .collect();
+    Ok(Some(planned))
+}
+
+/// The labels `--exclude` names, among every host Rex lists: `--exclude db-1` is right whether
+/// or not `--hosts` picked db-1. One that matches no listed host is an error, because a typo
+/// would otherwise run the command on the very host it was meant to spare.
+fn excluded_labels(all: &[HostEntry], raw: &str) -> Result<HashSet<String>, Fail> {
+    let selectors =
+        hosts::split_selectors(raw).map_err(|_| Fail::Usage("--exclude is empty".into()))?;
+    let matched =
+        hosts::select(all, &selectors).map_err(|e| Fail::Usage(format!("--exclude: {e}")))?;
+    Ok(matched.into_iter().map(|h| h.label).collect())
 }
 
 /// Hosts `--skip-recent` leaves out. Records that cannot be read stop the run: going on would

@@ -16,6 +16,7 @@ Rex has no remote-exec primitive in config: a Lua action's `rex.exec` has 30 sec
 fleet run [flags] -- COMMAND
   prepare + safety      empty command? secret-looking args? one string -> bash -c
   rex hosts list        -> selection (labels/globs) -> invalid labels become skipped
+  --exclude?            drops matching hosts from the selection; one matching nothing -> exit 64
   --skip-recent?        hosts whose newest recorded result failed become skipped
   rex hosts check       -> only "reachable" survives; unreadable output fails closed
   --dry?                print the plan, exit 0 (no session, no file)
@@ -28,7 +29,7 @@ fleet run [flags] -- COMMAND
       kill S                             unless --keep-panes (always if unfinished)
       host_event record
   SIGINT/SIGTERM/SIGHUP anywhere -> stop spawning, abort waits, kill what is registered
-  run_finish record, summary table, exit code
+  run_finish record, summary table (or one JSON document with --json), exit code
 ```
 
 Rex commands and where the docs describe them:

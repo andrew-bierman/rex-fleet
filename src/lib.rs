@@ -12,6 +12,7 @@ pub mod report;
 pub mod result;
 pub mod rex;
 pub mod run;
+pub mod run_json;
 pub mod safety;
 pub mod sanitize;
 pub mod store;
