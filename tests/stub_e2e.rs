@@ -729,3 +729,42 @@ fn a_json_run_that_is_refused_prints_no_document_and_says_why() {
     );
     assert_eq!(b.count("new"), 0);
 }
+
+/// Every host is its own Rex server, so two can hand out the same session id. Tracking what
+/// is owed by id alone killed one of them and left the other running, unreported.
+#[test]
+fn two_hosts_returning_the_same_session_id_are_both_killed() {
+    let b = Bench::new("same-session-id", &["web-1", "web-2"]);
+    b.hook(
+        "new",
+        "printf '{\"session_id\":\"session:00000001\",\"initial_windows\":[{\"block_ids\":[\"block:00000001\"]}]}\\n'\n",
+    );
+    b.hook("wait", "touch \"$dir/waiting.$host\"\nsleep 300 &\nwait\n");
+    let child = b
+        .command(&["run", "--yes", "--", "uptime"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(b.dir.join("waiting.web-1").exists() && b.dir.join("waiting.web-2").exists()) {
+        assert!(Instant::now() < deadline, "the waits never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: signalling the fleet process this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let (code, out, err) = wait_with_limit(child, Duration::from_secs(30));
+    assert_eq!(code, 130, "{out}{err}");
+    // Interrupt cleanup goes through Registry, so both hosts must get their own kill.
+    let kills: Vec<String> = b
+        .calls()
+        .into_iter()
+        .filter(|(_, sub)| sub == "kill")
+        .map(|(host, _)| host)
+        .collect();
+    assert_eq!(kills.len(), 2, "{:?}", b.calls());
+    for host in ["web-1", "web-2"] {
+        assert!(kills.iter().any(|h| h == host), "{:?}", b.calls());
+        let event = b.host_event(host);
+        assert_eq!(event["error_kind"], "interrupted", "{event}");
+        assert_eq!(event["killed"], true, "{event}");
+    }
+}
