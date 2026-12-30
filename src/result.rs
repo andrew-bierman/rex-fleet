@@ -95,15 +95,19 @@ impl HostResult {
         }
     }
 
-    pub fn set_error(&mut self, kind: ErrorKind, message: impl Into<String>) {
+    pub fn set_error(&mut self, kind: ErrorKind, message: impl AsRef<str>) {
         self.error_kind = Some(kind);
-        self.error = Some(crate::sanitize::truncate_chars(
-            &crate::sanitize::clean_line(&message.into()),
-            300,
-        ));
+        let cleaned = crate::sanitize::clean_line(message.as_ref());
+        // UTF-8 char count never exceeds byte length, so short cleaned messages
+        // skip the char-count scan and second allocation in `truncate_chars`.
+        self.error = Some(if cleaned.len() <= 300 {
+            cleaned
+        } else {
+            crate::sanitize::truncate_chars(&cleaned, 300)
+        });
     }
 
-    pub fn with_error(mut self, kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub fn with_error(mut self, kind: ErrorKind, message: impl AsRef<str>) -> Self {
         self.set_error(kind, message);
         self
     }
@@ -124,18 +128,26 @@ pub struct Counts {
 }
 
 impl Counts {
-    pub fn of(results: &[HostResult]) -> Self {
+    pub fn tally(&mut self, state: State) {
+        match state {
+            State::Ok => self.ok += 1,
+            State::Failed => self.failed += 1,
+            State::Unreachable => self.unreachable += 1,
+            State::Timeout => self.timeout += 1,
+            State::Skipped => self.skipped += 1,
+        }
+    }
+
+    pub fn from_states(states: impl IntoIterator<Item = State>) -> Self {
         let mut c = Counts::default();
-        for r in results {
-            match r.state {
-                State::Ok => c.ok += 1,
-                State::Failed => c.failed += 1,
-                State::Unreachable => c.unreachable += 1,
-                State::Timeout => c.timeout += 1,
-                State::Skipped => c.skipped += 1,
-            }
+        for state in states {
+            c.tally(state);
         }
         c
+    }
+
+    pub fn of(results: &[HostResult]) -> Self {
+        Self::from_states(results.iter().map(|r| r.state))
     }
 
     /// 0 all ok, 1 any failed, 2 any unreachable, timeout or skipped (2 wins): a selected
@@ -193,5 +205,28 @@ mod tests {
         let r =
             HostResult::new("a", State::Failed).with_error(ErrorKind::Transport, "x\ny\x1b[31m");
         assert_eq!(r.error.as_deref(), Some("x\\x0ay"));
+
+        // Owned String and >300-byte UTF-8 messages both truncate to 300 chars cleanly.
+        let long_ascii = "a".repeat(350);
+        let r_long = HostResult::new("a", State::Failed).with_error(ErrorKind::Store, long_ascii);
+        assert_eq!(r_long.error.as_deref().unwrap().chars().count(), 300);
+
+        // 200 two-byte UTF-8 characters (400 bytes, <= 300 chars) stay intact without truncation.
+        let utf8_ok = "é".repeat(200);
+        let r_utf8 = HostResult::new("a", State::Failed).with_error(ErrorKind::Store, &utf8_ok);
+        assert_eq!(r_utf8.error.as_deref(), Some(utf8_ok.as_str()));
+    }
+
+    #[test]
+    fn counts_from_states_matches_counts_of() {
+        let states = [
+            State::Ok,
+            State::Failed,
+            State::Unreachable,
+            State::Timeout,
+            State::Skipped,
+            State::Ok,
+        ];
+        assert_eq!(Counts::from_states(states), counts(2, 1, 1, 1, 1));
     }
 }
