@@ -134,6 +134,8 @@ fn status_lists_runs_newest_first_with_their_results() {
 #[test]
 fn show_prints_results_and_saved_output_for_any_way_to_name_the_run() {
     let b = Bench::new("show", &["web-1", "web-2"]);
+    // web-1 finishes last and is still listed first.
+    b.hook("wait.web-1", "sleep 0.5\ndefault_call \"$@\"\n");
     b.hook("capture.web-1", "seq 1 30\n");
     b.hook("capture.web-2", "printf 'red \\033[31mtext\\033[0m\\n'\n");
     assert_eq!(b.run(&["--", "uptime"]), 0);
@@ -144,6 +146,10 @@ fn show_prints_results_and_saved_output_for_any_way_to_name_the_run() {
     assert_eq!(code, 0, "{err}");
     assert!(latest.contains(&id) && latest.contains("command: uptime"));
     assert!(latest.contains("ok 2  failed 0"), "{latest}");
+    assert!(
+        latest.find("--- web-1") < latest.find("--- web-2"),
+        "{latest}"
+    );
     assert!(latest.contains("... 20 earlier lines in out/"), "{latest}");
     assert!(latest.contains("\n21\n") && !latest.contains("\n20\n"));
     assert!(

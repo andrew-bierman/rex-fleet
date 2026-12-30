@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 use chrono::{Local, TimeZone};
-use comfy_table::{Cell, ColumnConstraint};
+use comfy_table::{Cell, ColumnConstraint, Width};
 use serde_json::{Value, json};
 
 use crate::cli::{ShowArgs, StatusArgs};
@@ -167,12 +167,17 @@ fn render_status<'a>(runs: impl Iterator<Item = &'a Run>) -> String {
     if let Some(id) = table.column_mut(0) {
         id.set_constraint(ColumnConstraint::ContentWidth);
     }
+    // Room for a whole date (and its padding), so it breaks before the time and not inside.
+    if let Some(started) = table.column_mut(1) {
+        started.set_constraint(ColumnConstraint::LowerBoundary(Width::Fixed(12)));
+    }
     format!("{table}\n")
 }
 
 pub fn show(args: &ShowArgs) -> Result<i32, Fail> {
     let history = History::new(Store::default_dir()?);
     let (mut run, unreadable) = history.find(&args.run)?;
+    run.sort_as_selected();
     // Taken before the run is narrowed: they always describe the whole run.
     let counts = run.counts();
     if let Some(host) = &args.host {
