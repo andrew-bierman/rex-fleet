@@ -95,6 +95,8 @@ Each line is one JSON object written with a single `write(2)` to an `O_APPEND` f
 
 `host_event` (`event: "finished"`, one per host): `host`, `state` (`ok|failed|unreachable|timeout|skipped`), `exit_code` (null unless the child's status is known), `duration_ms` (from just before `new` to just after `wait` returns), `output_ref`, `output_bytes`, `truncated`, `scrollback_possibly_dropped`, `error` (one sanitised line under 300 characters), `error_kind`, `session`, `block`, `killed`, `kill_error`. `orphans_killed` (ids found by label and killed after a `new` that did not return cleanly), `orphan_warning`. `error_kind` values: `unreachable`, `check_unparsed`, `check_failed`, `not_checked`, `invalid_label`, `duplicate_label`, `transport`, `protocol`, `cap`, `closed`, `timeout`, `capture`, `store`, `interrupted`, `signal` (the command was ended by a signal; `exit_code` is -1), `internal`. The non-terminal events `spawned` and `cleaned_up` are not emitted in v0.
 
+`fleet status` and `fleet show` (`src/history.rs`, `src/inspect.rs`) read these files back and never write. A run is put together from every line with its `run_id`, so one that crosses midnight is whole. The id is a ULID and carries the start time, which bounds the day files a lookup reads. An unusable line is counted, never fatal. `output_ref` is treated as untrusted: only the path fleet itself would have written, `out/<run_id>/<host>.txt`, is opened, and not through a link.
+
 Mapping to a [rex-ledger](https://github.com/andrew-bierman/rex-ledger) `command` record (its `docs/DESIGN.md`, data format v1; for the ledger side to implement, its schema is not final): `kind:"command"`, `id:"fleet.<run_id>.<host>"`, `ts` = `ts - duration_ms`, `dur_ms` = `duration_ms`, `exit` = `exit_code`, `cmd` = the shell-quoted argv from `run_start`, `host` = the remote host, `actor:"agent"`, `actor_src:"rex-fleet"`, plus extras `fleet_run`, `state`, `output_ref` that readers without them ignore. A ledger `snippet` can come from the tail 4000 bytes of the referenced output file.
 
 ### Safety
@@ -112,7 +114,6 @@ Mapping to a [rex-ledger](https://github.com/andrew-bierman/rex-ledger) `command
 ## Later (design only)
 
 - **Live per-host panes.** One labelled pane per host streaming output as it happens: `rex split` (docs l.5941) or `rex new --window` (docs l.5882) on each host, with `rex events -s SESSION` for block events (docs l.6740; block events need `-s`). Not built: it needs a client that shows panes, and it changes cleanup (a person may close a pane).
-- **`fleet status` and `fleet show RUN_ID`.** Read the JSONL back.
 - **`--skip-recent`.** Skip hosts that failed in the last N minutes, from the state directory (idea from rex-agents, below).
 - **Fleet ops dashboard.** An idea raised early on was "fleet ops as an agent dashboard, different from the notifications Rex shows natively". That reads as a live view of which agents and commands run on which machines, which overlaps rex-agents and rexboard rather than a command runner. It is recorded as an open question and treated as design-only: the records are shaped (one line per host event, versioned, append-only) so a dashboard or the ledger can read them later.
 

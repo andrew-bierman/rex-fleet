@@ -164,22 +164,27 @@ fn state_cell(r: &HostResult) -> String {
     }
 }
 
-pub fn render_summary(
-    results: &[HostResult],
-    counts: &Counts,
-    state_dir: &Path,
-    run_id: &str,
-    tail_lines: usize,
-) -> String {
+/// An empty table in fleet's style.
+pub fn table<const N: usize>(header: [&str; N]) -> Table {
     let mut table = Table::new();
     table
         .load_preset(UTF8_FULL_CONDENSED)
         .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(["HOST", "STATE", "EXIT", "TIME", "OUTPUT", "NOTE"]);
+        .set_header(header);
     // A terminal that reports no width (some ptys say 0 columns) is not one column wide.
     if table.width() == Some(0) {
         table.set_content_arrangement(ContentArrangement::Disabled);
     }
+    table
+}
+
+pub fn seconds(ms: u64) -> String {
+    format!("{:.1}s", ms as f64 / 1000.0)
+}
+
+/// One row per host.
+pub fn results_table(results: &[HostResult]) -> Table {
+    let mut table = table(["HOST", "STATE", "EXIT", "TIME", "OUTPUT", "NOTE"]);
     for r in results {
         let output = if r.output_bytes == 0 {
             "-".to_string()
@@ -204,32 +209,35 @@ pub fn render_summary(
             Cell::new(if r.duration_ms == 0 {
                 "-".into()
             } else {
-                format!("{:.1}s", r.duration_ms as f64 / 1000.0)
+                seconds(r.duration_ms)
             }),
             Cell::new(output),
             Cell::new(truncate_chars(&clean_line(note.trim()), 90)),
         ]);
     }
-    let mut out = format!("{table}\n");
-    let _ = writeln!(
-        out,
+    table
+}
+
+pub fn counts_line(counts: &Counts) -> String {
+    format!(
         "ok {}  failed {}  unreachable {}  timeout {}  skipped {}",
         counts.ok, counts.failed, counts.unreachable, counts.timeout, counts.skipped
-    );
-    let _ = writeln!(
-        out,
-        "run {run_id}; records and output in {}",
-        clean_line(&state_dir.display().to_string())
-    );
+    )
+}
+
+pub fn output_heading(r: &HostResult) -> String {
+    format!("--- {} ({}) ---", clean_line(&r.host), state_cell(r))
+}
+
+/// Sessions the run did not kill, under `kept_heading`, then what it could not account for.
+pub fn session_notes(results: &[HostResult], kept_heading: &str) -> String {
+    let mut out = String::new();
     let kept: Vec<_> = results
         .iter()
         .filter(|r| r.session.is_some() && !r.killed)
         .collect();
     if !kept.is_empty() {
-        let _ = writeln!(
-            out,
-            "sessions left running or kept (kill them with `rex -S HOST kill SESSION`):"
-        );
+        let _ = writeln!(out, "{kept_heading}");
         for r in kept {
             let _ = writeln!(
                 out,
@@ -252,12 +260,32 @@ pub fn render_summary(
             let _ = writeln!(out, "WARNING: {}: {}", clean_line(&r.host), clean_line(w));
         }
     }
+    out
+}
+
+pub fn render_summary(
+    results: &[HostResult],
+    counts: &Counts,
+    state_dir: &Path,
+    run_id: &str,
+    tail_lines: usize,
+) -> String {
+    let mut out = format!("{}\n{}\n", results_table(results), counts_line(counts));
+    let _ = writeln!(
+        out,
+        "run {run_id}; records and output in {}",
+        clean_line(&state_dir.display().to_string())
+    );
+    out.push_str(&session_notes(
+        results,
+        "sessions left running or kept (kill them with `rex -S HOST kill SESSION`):",
+    ));
     if tail_lines > 0 {
         for r in results.iter().filter(|r| r.preview.is_some()) {
             let text = clean_text(r.preview.as_deref().unwrap_or(""));
             let lines: Vec<&str> = text.lines().collect();
             let from = lines.len().saturating_sub(tail_lines);
-            let _ = writeln!(out, "\n--- {} ({}) ---", clean_line(&r.host), state_cell(r));
+            let _ = writeln!(out, "\n{}", output_heading(r));
             if from > 0 {
                 let _ = writeln!(
                     out,

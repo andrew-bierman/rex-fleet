@@ -46,7 +46,9 @@ Require the installer's `fleet --help ok` line for that prefix and a passing ide
 
 ## Commands and flags
 
-One command: `fleet run [FLAGS] -- COMMAND`. Several arguments after `--` run exactly as given, with no shell. One string containing spaces runs as `bash -c`. `--dry` shows the exact argv.
+Three commands: `fleet run` runs something, and [`fleet status` and `fleet show`](#past-runs) read past runs back.
+
+`fleet run [FLAGS] -- COMMAND`. Several arguments after `--` run exactly as given, with no shell. One string containing spaces runs as `bash -c`. `--dry` shows the exact argv.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -72,7 +74,34 @@ fleet run --yes -- bash -c 'journalctl -u tailscaled --since -1h > ~/ts.log; wc 
 
 Do not put secrets on the command line. Arguments are visible in `ps` on the host, and those not recognised as secrets are saved in the run records. A command that looks like it carries a secret is flagged by `--dry` and refused on a real run unless you pass `--allow-secret-args`. Even then the flagged arguments are written as `<redacted>` in the records.
 
+### Past runs
+
+`fleet status` lists recorded runs, newest first. `fleet show [RUN]` prints one run: its command, each host's result and the end of each host's saved output. Both read the [state directory](#configuration) only: Rex is not called, and nothing is written, not even the directory.
+
+`RUN` is `latest` (the default), a run id, or the start of an id that no other run shares, in any case. Ids begin with the time, so runs made close together share their first characters.
+
+| Command | Flag | Default | Meaning |
+| --- | --- | --- | --- |
+| `status` | `-n`, `--limit N` | `10` | Most runs to list. |
+| `show` | `--host HOST` | every host | Only this host. The counts still describe the whole run. |
+| `show` | `--tail LINES` | `10` | Lines of each host's saved output to print (`0` for none). |
+| `show` | `--full` | off | Print all of the saved output. |
+| both | `--json` | off | Print one JSON document instead. |
+
+A run is `unfinished` when it has no `run_finish` record: it is still running, or fleet was killed. Hosts it selected that have no result yet are listed. Lines that are damaged or from a newer fleet are skipped, with a note on stderr.
+
+```sh
+fleet show latest --host web-1 --full
+fleet status --json | jq '.runs[] | select(.exit != 0) | .run_id'
+```
+
+The JSON has `v` (1), `state_dir` and `unreadable_lines`. For each run it has `run_id`, `started_ms`, `finished`, `interrupted`, `exit` and `duration_ms` (null until the run finishes), `counts`, `without_result`, `cmd`, `cmd_trunc`, `user` and `host_machine`; `status` puts the runs in `runs`. `show` adds `results`: the [`host_event`](DESIGN.md#records) fields for each host, plus `output`, `output_omitted_lines` and `output_error`. New fields may appear without a change of `v`. Text in the JSON is as recorded, not cleaned for a terminal.
+
+Both exit 0 when they printed something, whatever the run's own result was, 64 for a run or host that is not there, and 70 when the records cannot be read.
+
 ### Exit codes
+
+These are the exit codes of `fleet run`.
 
 | Code | Meaning |
 | --- | --- |
