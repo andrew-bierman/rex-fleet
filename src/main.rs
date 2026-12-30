@@ -1,3 +1,4 @@
+use anyhow::Context;
 use clap::Parser;
 use rex_fleet::cli::{Cli, Cmd};
 use rex_fleet::inspect;
@@ -5,8 +6,7 @@ use rex_fleet::report::err;
 use rex_fleet::run::{Fail, run};
 use rex_fleet::sanitize::clean_line;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
@@ -18,7 +18,22 @@ async fn main() {
         }
     };
     let done = match cli.command {
-        Cmd::Run(args) => run(args).await,
+        // Only `fleet run` uses async subprocesses; keep `--help`, `--version`,
+        // `fleet status`, and `fleet show` free of Tokio runtime startup overhead.
+        Cmd::Run(args) => match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("starting async runtime")
+        {
+            Ok(rt) => {
+                let res = rt.block_on(run(args));
+                // A stalled stderr pipe can leave `err_briefly`'s `spawn_blocking` thread
+                // blocked in write(2); do not let `Runtime::drop` hang before process exit.
+                rt.shutdown_background();
+                res
+            }
+            Err(e) => Err(Fail::Internal(e)),
+        },
         Cmd::Status(args) => inspect::status(&args),
         Cmd::Show(args) => inspect::show(&args),
     };
