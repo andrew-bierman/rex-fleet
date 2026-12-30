@@ -86,6 +86,10 @@ pub struct RunArgs {
     #[arg(long, value_name = "SELECTORS")]
     pub hosts: Option<String>,
 
+    /// Hosts to leave out, written like --hosts; wins over it
+    #[arg(long, value_name = "SELECTORS")]
+    pub exclude: Option<String>,
+
     /// Skip hosts whose newest result in the last DURATION was failed, unreachable or timeout
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     pub skip_recent: Option<Duration>,
@@ -117,6 +121,10 @@ pub struct RunArgs {
     /// Print the plan (hosts, reachability, exact command) and stop; creates nothing
     #[arg(long)]
     pub dry: bool,
+
+    /// Print the result (with --dry, the plan) as one JSON document on stdout
+    #[arg(long)]
+    pub json: bool,
 
     /// Leave the Rex sessions of finished hosts open (a command that has not finished is still killed)
     #[arg(long)]

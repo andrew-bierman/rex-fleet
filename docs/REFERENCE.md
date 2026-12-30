@@ -53,6 +53,7 @@ Three commands: `fleet run` runs something, and [`fleet status` and `fleet show`
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A comma inside braces separates glob alternates (`web-{1,2}`; whitespace around an alternate is ignored). A selector that matches nothing is an error before anything runs. |
+| `--exclude SELECTORS` | none | Leave these hosts out, written like `--hosts` and applied after it. They are not probed, reported or counted, so they do not change the exit code. A selector that matches no host Rex lists is an error, so a typo cannot run the command on the host it was meant to spare. Leaving no host at all is refused (exit 64); with `--dry` it is an empty plan. |
 | `--skip-recent DURATION` | off | Skip a host whose newest result in the last DURATION was `failed`, `unreachable` or `timeout`, whatever the command was. A host that has finished `ok` since then runs again. The skipped host is not probed, so a dead one no longer costs a `--check-timeout`. It is reported as `skipped` with the failure's age and run id, which makes the exit code 2 (64 when no host is left). Results that say nothing about the host do not count: `skipped`, interrupted, or trouble on this machine such as a reachability check that did not run. So a skipped host is tried again once DURATION has passed. The failures come from the [state directory](#configuration) on this machine. |
 | `--timeout DURATION` | `60s` | How long to wait for the command on each host. On expiry the host is `timeout` and its session is killed. Durations are more than zero and at most 7 days. |
 | `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). `rex` enforces it; if it does not answer, fleet gives up 5 seconds later. |
@@ -61,6 +62,7 @@ Three commands: `fleet run` runs something, and [`fleet status` and `fleet show`
 | `--max-output SIZE` | `1MiB` | Most output kept per host, at least `1KiB`. The tail is kept and the record says `truncated`. |
 | `--tail LINES` | `10` | Lines of each host's output printed after the table (`0` for none). The full captured output is in the state directory. |
 | `--dry` | off | Print the plan and stop. Starts no session and writes no record. |
+| `--json` | off | Print one JSON document on stdout instead of text: the result, or the plan with `--dry`. See [JSON output](#json-output-of-fleet-run). |
 | `--keep-panes` | off | Leave finished hosts' sessions open and list them. A command that has not finished (timed out, or its wait failed) is still killed, and Ctrl-C always kills what is still running. |
 | `-y`, `--yes` | off | Skip the confirmation. Required when stdin is not a terminal. |
 | `--allow-secret-args` | off | Run a command that looks like it carries a secret. Without it such a command is refused (exit 64). Flagged arguments are redacted in the records either way. |
@@ -74,6 +76,18 @@ fleet run --yes -- bash -c 'journalctl -u tailscaled --since -1h > ~/ts.log; wc 
 ```
 
 Do not put secrets on the command line. Arguments are visible in `ps` on the host, and those not recognised as secrets are saved in the run records. A command that looks like it carries a secret is flagged by `--dry` and refused on a real run unless you pass `--allow-secret-args`. Even then the flagged arguments are written as `<redacted>` in the records.
+
+### JSON output of `fleet run`
+
+```sh
+fleet run --yes --json -- uptime | jq -r '.hosts[] | select(.state != "ok") | .host'
+```
+
+A run prints `v` (1), `dry` (false), `run_id`, `state_dir`, `exit` (the process's own exit code), `interrupted`, `duration_ms`, `counts`, `hosts` and `kept_sessions` (`host` and `session` of each one left open). Each entry of `hosts` has the [`host_event`](DESIGN.md#records) fields plus `output`, the last `--tail` lines, and `output_omitted_lines`; `fleet show RUN --full --json` has the rest.
+
+With `--dry` it prints `v`, `dry` (true), `cmd`, `wrapped` (true when a script string became `bash -c`), `rex_version`, `timeout_ms`, `check_timeout_ms`, `parallel`, `max_output` (bytes), `keep_panes`, `secret_warnings` and `hosts`: `host`, `action` (`run`, `unreachable` or `skipped`), `error` and `error_kind`. Arguments that look like secrets are `<redacted>` in `cmd`.
+
+The plan is not repeated on stderr unless it is needed: to answer the confirmation, or to see why every host was skipped. Warnings and errors still go to stderr. When fleet refuses to run, fails internally or is interrupted before the run starts, or a second signal ends it, stdout is empty, so check the exit code (64, 70 or 130) before parsing. New fields may appear without a change of `v`. Text is not cleaned for a terminal.
 
 ### Past runs
 

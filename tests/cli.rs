@@ -35,6 +35,7 @@ fn run_help_lists_every_flag_and_the_exit_codes() {
     assert_eq!(code, 0);
     for flag in [
         "--hosts",
+        "--exclude",
         "--skip-recent",
         "--timeout",
         "--check-timeout",
@@ -43,6 +44,7 @@ fn run_help_lists_every_flag_and_the_exit_codes() {
         "--max-output",
         "--tail",
         "--dry",
+        "--json",
         "--keep-panes",
         "--yes",
     ] {
@@ -159,6 +161,111 @@ fn a_brace_glob_selects_its_alternates() {
     );
     assert_eq!(code, 64, "{err}");
     assert!(err.contains("bad host selector"), "{err}");
+}
+
+#[test]
+fn exclude_takes_hosts_out_of_the_selection() {
+    let dry = |name: &str, flags: &[&str]| {
+        let args = [&["run", "--dry"], flags, &["--", "uptime"]].concat();
+        fleet_with_hosts(name, WEB_AND_DB, WEB_AND_DB_UP, &args)
+    };
+    let (code, out, err) = dry("exclude", &["--exclude", "WEB-{1, 9}"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("hosts (2 selected, 2 will run)"), "{out}");
+    assert!(!out.contains("web-1"), "{out}");
+
+    // It names listed hosts, not only selected ones, and wins over --hosts.
+    let (code, out, err) = dry(
+        "exclude-hosts",
+        &["--hosts", "web-*", "--exclude", "web-2,db-1"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("hosts (1 selected, 1 will run)"), "{out}");
+    assert!(out.contains("web-1") && !out.contains("web-2"), "{out}");
+
+    // A typo must not run the command on the host it was meant to spare.
+    for (name, bad, why) in [
+        (
+            "exclude-typo",
+            "web-1,bd-1",
+            "--exclude: no host matches: bd-1",
+        ),
+        ("exclude-empty", " , ", "--exclude is empty"),
+        ("exclude-syntax", "web-{1", "bad host selector"),
+    ] {
+        let (code, out, err) = dry(name, &["--exclude", bad]);
+        assert_eq!(code, 64, "{bad}: {out}{err}");
+        assert!(err.contains(why), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn excluding_every_host_refuses_a_real_run_and_plans_an_empty_one() {
+    let run = |name: &str, flags: &[&str]| {
+        let args = [&["run"], flags, &["--exclude", "*", "--", "uptime"]].concat();
+        fleet_with_hosts(name, WEB_AND_DB, WEB_AND_DB_UP, &args)
+    };
+    let (code, out, err) = run("exclude-all", &["--yes"]);
+    assert_eq!(code, 64, "{out}{err}");
+    assert!(err.contains("--exclude leaves no host"), "{err}");
+    let (code, out, _) = run("exclude-all-dry", &["--dry"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("--exclude leaves no host"), "{out}");
+    let (code, out, _) = run("exclude-all-json", &["--dry", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["hosts"], serde_json::json!([]));
+}
+
+#[test]
+fn a_json_plan_is_one_document_with_a_reason_for_each_host_left_out() {
+    let (code, out, err) = fleet_with_hosts(
+        "json-dry",
+        WEB_AND_DB,
+        r#"{"hosts":[{"label":"web-1","status":"reachable"},
+                     {"label":"db-1","status":"down","detail":"no route"}]}"#,
+        &[
+            "run",
+            "--dry",
+            "--json",
+            "--timeout",
+            "90s",
+            "--",
+            "env",
+            "API_KEY=hunter2hunter2",
+            "true",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["v"], 1);
+    assert_eq!(doc["dry"], true);
+    assert_eq!(doc["timeout_ms"], 90_000);
+    let hosts: Vec<_> = doc["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["host"].clone(),
+                h["action"].clone(),
+                h["error_kind"].clone(),
+            )
+        })
+        .collect();
+    let null = serde_json::Value::Null;
+    assert_eq!(
+        hosts,
+        [
+            ("web-1".into(), "run".into(), null),
+            ("web-2".into(), "unreachable".into(), "not_checked".into()),
+            ("db-1".into(), "unreachable".into(), "unreachable".into()),
+        ]
+    );
+    // A document meant for logs and other programs does not repeat the secret.
+    assert!(!out.contains("hunter2"), "{out}");
+    assert_eq!(doc["secret_warnings"].as_array().unwrap().len(), 1);
+    assert!(!err.contains("command:"), "{err}");
 }
 
 #[test]
