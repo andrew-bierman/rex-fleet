@@ -112,7 +112,6 @@ Mapping to a [rex-ledger](https://github.com/andrew-bierman/rex-ledger) `command
 ## Later (design only)
 
 - **Live per-host panes.** One labelled pane per host streaming output as it happens: `rex split` (docs l.5941) or `rex new --window` (docs l.5882) on each host, with `rex events -s SESSION` for block events (docs l.6740; block events need `-s`). Not built: it needs a client that shows panes, and it changes cleanup (a person may close a pane).
-- **`fleet status` and `fleet show RUN_ID`.** Read the JSONL back.
 - **`--skip-recent`.** Skip hosts that failed in the last N minutes, from the state directory (idea from rex-agents, below).
 - **Fleet ops dashboard.** An idea raised early on was "fleet ops as an agent dashboard, different from the notifications Rex shows natively". That reads as a live view of which agents and commands run on which machines, which overlaps rex-agents and rexboard rather than a command runner. It is recorded as an open question and treated as design-only: the records are shaped (one line per host event, versioned, append-only) so a dashboard or the ledger can read them later.
 

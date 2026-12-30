@@ -26,6 +26,49 @@ pub struct Cli {
 pub enum Cmd {
     /// Run a command on the selected Rex hosts
     Run(RunArgs),
+    /// List recent recorded runs from the state directory
+    Status(StatusArgs),
+    /// Inspect one recorded run and its captured host output
+    Show(ShowArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct StatusArgs {
+    /// Most recent runs to list (1 to 1000)
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=1000), value_name = "N")]
+    pub limit: u16,
+
+    /// Emit machine-readable JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShowArgs {
+    /// Run ID, unique case-insensitive prefix, or `latest`
+    #[arg(value_name = "RUN_ID")]
+    pub run_id: String,
+
+    /// Show only the named host (case-insensitive)
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Lines of each host's captured output to print (0 for none)
+    #[arg(
+        long,
+        default_value_t = 20,
+        conflicts_with = "full",
+        value_name = "LINES"
+    )]
+    pub tail: usize,
+
+    /// Print each host's full captured output instead of a tail
+    #[arg(long)]
+    pub full: bool,
+
+    /// Emit machine-readable JSON on stdout
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -137,9 +180,35 @@ mod tests {
             "fleet", "run", "--dry", "--hosts", "a,b", "--", "bash", "-c", "x; y",
         ])
         .unwrap();
-        let Cmd::Run(a) = cli.command;
+        let Cmd::Run(a) = cli.command else {
+            panic!("expected run subcommand");
+        };
         assert!(a.dry);
         assert_eq!(a.command, ["bash", "-c", "x; y"]);
         assert!(Cli::try_parse_from(["fleet", "run", "uptime"]).is_err());
+    }
+
+    #[test]
+    fn status_and_show_flags_parse() {
+        let cli = Cli::try_parse_from(["fleet", "status", "--limit", "5", "--json"]).unwrap();
+        let Cmd::Status(s) = cli.command else {
+            panic!("expected status subcommand");
+        };
+        assert_eq!(s.limit, 5);
+        assert!(s.json);
+        assert!(Cli::try_parse_from(["fleet", "status", "--limit", "0"]).is_err());
+
+        let cli = Cli::try_parse_from([
+            "fleet", "show", "latest", "--host", "web-1", "--full", "--json",
+        ])
+        .unwrap();
+        let Cmd::Show(s) = cli.command else {
+            panic!("expected show subcommand");
+        };
+        assert_eq!(s.run_id, "latest");
+        assert_eq!(s.host.as_deref(), Some("web-1"));
+        assert!(s.full);
+        assert!(s.json);
+        assert!(Cli::try_parse_from(["fleet", "show", "latest", "--tail", "5", "--full"]).is_err());
     }
 }

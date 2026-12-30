@@ -46,7 +46,11 @@ Require the installer's `fleet --help ok` line for that prefix and a passing ide
 
 ## Commands and flags
 
-One command: `fleet run [FLAGS] -- COMMAND`. Several arguments after `--` run exactly as given, with no shell. One string containing spaces runs as `bash -c`. `--dry` shows the exact argv.
+Three subcommands: `fleet run [FLAGS] -- COMMAND`, `fleet status [FLAGS]`, and `fleet show <RUN_ID|latest> [FLAGS]`.
+
+### `fleet run`
+
+Several arguments after `--` run exactly as given, with no shell. One string containing spaces runs as `bash -c`. `--dry` shows the exact argv.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -71,6 +75,26 @@ fleet run --yes -- bash -c 'journalctl -u tailscaled --since -1h > ~/ts.log; wc 
 ```
 
 Do not put secrets on the command line. Arguments are visible in `ps` on the host, and those not recognised as secrets are saved in the run records. A command that looks like it carries a secret is flagged by `--dry` and refused on a real run unless you pass `--allow-secret-args`. Even then the flagged arguments are written as `<redacted>` in the records.
+
+### `fleet status`
+
+Lists recent recorded runs from `$REX_FLEET_DIR/runs/YYYY-MM-DD.jsonl` newest-first, read-only (tolerates truncated/malformed lines and incomplete runs).
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--limit N` | `20` | Most recent runs to list (1 to 1000). |
+| `--json` | off | Emit a single JSON object (`state_dir`, `runs`) on stdout. |
+
+### `fleet show`
+
+Inspects one recorded run (`fleet show <RUN_ID|latest>`) and reads back captured output files under `$REX_FLEET_DIR/out/`. Accepts `latest`, an exact case-insensitive run ID, or a unique case-insensitive prefix.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--host HOST` | all hosts | Show only the named host (case-insensitive). |
+| `--tail LINES` | `20` | Lines of each host's captured output to print (`0` for none). Conflicts with `--full`. |
+| `--full` | off | Print each host's full captured output instead of a tail. Conflicts with `--tail`. |
+| `--json` | off | Emit a single JSON object with run metadata, host events, and captured output on stdout. |
 
 ### Exit codes
 

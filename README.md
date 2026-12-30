@@ -56,6 +56,8 @@ Or clone, run `mise trust && mise install && mise run install`, and check `fleet
 fleet run --dry -- uptime        # show hosts, reachability and the exact command; runs nothing
 fleet run -- uptime              # run on every host after a confirmation
 fleet run --yes --hosts 'web-*,db-1' --timeout 30s -- systemctl is-active tailscaled
+fleet status                     # list recent recorded runs from the state directory
+fleet show latest --full         # inspect the newest run and all captured host output
 ```
 
 Sample summary from the end-to-end tests:
