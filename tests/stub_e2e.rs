@@ -664,3 +664,68 @@ fn skip_recent_refuses_to_run_when_the_records_cannot_be_read() {
     assert!(err.contains("--skip-recent could not read"), "{err}");
     assert_eq!(b.count("new"), 0);
 }
+
+#[test]
+fn a_json_run_prints_one_document_that_agrees_with_the_records() {
+    let b = Bench::new("json-run", &["web-1", "web-2", "db-1"]);
+    b.hook("capture.web-1", "printf 'one\\ntwo\\nthree\\n'\n");
+    b.hook(
+        "wait.web-2",
+        "echo '{\"exit_code\":3}'\necho 'exit status 3' >&2\nexit 3\n",
+    );
+    let (code, out, err) = b.run(&[
+        "run",
+        "--yes",
+        "--json",
+        "--tail",
+        "2",
+        "--keep-panes",
+        "--exclude",
+        "db-*",
+        "--",
+        "uptime",
+    ]);
+    assert_eq!(code, 1, "{out}{err}");
+    let doc: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(doc["dry"], false);
+    assert_eq!(doc["exit"], 1);
+    assert_eq!(doc["interrupted"], false);
+    assert_eq!(doc["counts"]["ok"], 1);
+    assert_eq!(doc["counts"]["failed"], 1);
+    assert_eq!(doc["state_dir"], b.state().display().to_string());
+    // The human plan and table are not repeated beside the document.
+    assert!(!err.contains("command:") && !err.contains("HOST"), "{err}");
+
+    // An excluded host is not part of the run at all.
+    let hosts = doc["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2, "{out}");
+    assert!(b.calls().iter().all(|(h, _)| h != "db-1"));
+    assert!(!last_check(&b).contains("db-1"));
+
+    assert_eq!(hosts[0]["output"], "two\nthree\n");
+    assert_eq!(hosts[0]["output_omitted_lines"], 1);
+    for host in hosts {
+        let event = b.host_event(host["host"].as_str().unwrap());
+        assert_eq!(event["run_id"], doc["run_id"]);
+        for key in ["state", "exit_code", "duration_ms", "output_ref", "session"] {
+            assert_eq!(host[key], event[key], "{key}");
+        }
+    }
+    let kept = doc["kept_sessions"].as_array().unwrap();
+    assert_eq!(kept.len(), 2, "{out}");
+    assert_eq!(kept[0]["session"], hosts[0]["session"]);
+}
+
+#[test]
+fn a_json_run_that_is_refused_prints_no_document_and_says_why() {
+    let b = Bench::new("json-refused", &["web-1"]);
+    // Without --yes someone has to see the plan, so it is still shown.
+    let (code, out, err) = b.run(&["run", "--json", "--", "uptime"]);
+    assert_eq!(code, 64, "{err}");
+    assert_eq!(out, "");
+    assert!(
+        err.contains("command: uptime") && err.contains("--yes"),
+        "{err}"
+    );
+    assert_eq!(b.count("new"), 0);
+}
