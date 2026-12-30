@@ -1,5 +1,6 @@
 //! `fleet status` and `fleet show`: past runs, from the records alone. Neither calls Rex.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -9,10 +10,10 @@ use serde_json::{Value, json};
 
 use crate::cli::{ShowArgs, StatusArgs};
 use crate::history::{History, HostRecord, Pick, Run};
-use crate::report::{self, err, seconds, shell_line};
+use crate::report::{self, clean_line_cow, err, seconds, shell_line};
 use crate::result::Counts;
 use crate::run::Fail;
-use crate::sanitize::{clean_line, clean_text, truncate_chars};
+use crate::sanitize::{clean_text, truncate_chars};
 use crate::store::Store;
 
 /// Version of the JSON documents printed here. Fields may be added without a new one.
@@ -54,12 +55,12 @@ fn local_time(ms: u64) -> String {
         .map_or("-".into(), |t| t.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
-fn result_word(run: &Run) -> String {
+fn result_word(run: &Run) -> Cow<'static, str> {
     match &run.finish {
-        None => "unfinished".into(),
-        Some(f) if f.interrupted => "interrupted".into(),
-        Some(f) if f.exit == 0 => "ok".into(),
-        Some(f) => format!("exit {}", f.exit),
+        None => Cow::Borrowed("unfinished"),
+        Some(f) if f.interrupted => Cow::Borrowed("interrupted"),
+        Some(f) if f.exit == 0 => Cow::Borrowed("ok"),
+        Some(f) => Cow::Owned(format!("exit {}", f.exit)),
     }
 }
 
@@ -70,33 +71,38 @@ fn tally(run: &Run) -> String {
         Some(_) => 0,
         None => u32::try_from(run.without_result().len()).unwrap_or(u32::MAX),
     };
-    let parts: Vec<String> = [
+    let mut out = String::new();
+    for (n, what) in [
         (c.ok, "ok"),
         (c.failed, "failed"),
         (c.unreachable, "unreachable"),
         (c.timeout, "timeout"),
         (c.skipped, "skipped"),
         (waiting, "without a result"),
-    ]
-    .iter()
-    .filter(|(n, _)| *n > 0)
-    .map(|(n, what)| format!("{n} {what}"))
-    .collect();
-    if parts.is_empty() {
-        "-".into()
-    } else {
-        parts.join(", ")
+    ] {
+        if n > 0 {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{n} {what}");
+        }
     }
+    if out.is_empty() {
+        out.push('-');
+    }
+    out
 }
 
-fn command_line(run: &Run) -> String {
+fn command_line(run: &Run) -> Cow<'static, str> {
     match &run.start {
-        None => "(not recorded)".into(),
-        Some(s) => format!(
-            "{}{}",
-            shell_line(&s.cmd),
-            if s.cmd_trunc { " [cut]" } else { "" }
-        ),
+        None => Cow::Borrowed("(not recorded)"),
+        Some(s) => {
+            let mut line = shell_line(&s.cmd);
+            if s.cmd_trunc {
+                line.push_str(" [cut]");
+            }
+            Cow::Owned(line)
+        }
     }
 }
 
@@ -135,33 +141,42 @@ pub fn status(args: &StatusArgs) -> Result<i32, Fail> {
         }))?;
         return Ok(0);
     }
-    let dir = clean_line(&history.root().display().to_string());
+    let dir_raw = history.root().display().to_string();
+    let dir = clean_line_cow(&dir_raw);
     note_unreadable(loaded.unreadable);
     if loaded.is_empty() {
         out(&format!("no runs recorded in {dir}\n"));
         return Ok(0);
     }
-    out(&format!(
-        "{}records in {dir}; `fleet show RUN` prints one run\n",
-        render_status(loaded.newest_first())
-    ));
+    let mut rendered = render_status(loaded.newest_first());
+    let _ = writeln!(
+        rendered,
+        "records in {dir}; `fleet show RUN` prints one run"
+    );
+    out(&rendered);
     Ok(0)
 }
 
 fn render_status<'a>(runs: impl Iterator<Item = &'a Run>) -> String {
     let mut table = report::table(["RUN", "STARTED", "RESULT", "TIME", "HOSTS", "COMMAND"]);
     for run in runs {
+        let cmd = command_line(run);
+        let cmd_cell: Cow<'_, str> = if cmd.len() <= 60 {
+            cmd
+        } else {
+            Cow::Owned(truncate_chars(&cmd, 60))
+        };
+        let time: Cow<'static, str> = match &run.finish {
+            None => Cow::Borrowed("-"),
+            Some(f) => Cow::Owned(seconds(f.duration_ms)),
+        };
         table.add_row(vec![
             Cell::new(&run.run_id),
             Cell::new(local_time(run.started_ms())),
             Cell::new(result_word(run)),
-            Cell::new(
-                run.finish
-                    .as_ref()
-                    .map_or("-".into(), |f| seconds(f.duration_ms)),
-            ),
+            Cell::new(time),
             Cell::new(tally(run)),
-            Cell::new(truncate_chars(&command_line(run), 60)),
+            Cell::new(cmd_cell),
         ]);
     }
     // On a narrow terminal the other columns wrap: a wrapped run id cannot be copied.
@@ -224,7 +239,7 @@ pub fn show(args: &ShowArgs) -> Result<i32, Fail> {
         let text = match history.output(&run.run_id, &h.result) {
             Ok(None) => continue,
             Ok(Some(text)) => render_output(&text, tail, h.result.output_ref.as_deref()),
-            Err(why) => format!("({})\n", clean_line(&why)),
+            Err(why) => format!("({})\n", clean_line_cow(&why)),
         };
         if !out(&format!("\n{}\n{text}", report::output_heading(&h.result))) {
             break;
@@ -262,14 +277,16 @@ fn render_run(run: &Run, counts: &Counts, one_host: bool) -> String {
     let mut text = String::new();
     let _ = writeln!(text, "run:     {}", run.run_id);
     let _ = writeln!(text, "command: {}", command_line(run));
-    let by = run.start.as_ref().map_or(String::new(), |s| {
-        format!(
+    let _ = write!(text, "started: {}", local_time(run.started_ms()));
+    if let Some(s) = &run.start {
+        let _ = write!(
+            text,
             " by {} on {}",
-            clean_line(&s.user),
-            clean_line(&s.host_machine)
-        )
-    });
-    let _ = writeln!(text, "started: {}{by}", local_time(run.started_ms()));
+            clean_line_cow(&s.user),
+            clean_line_cow(&s.host_machine)
+        );
+    }
+    text.push('\n');
     let _ = match &run.finish {
         Some(f) => writeln!(
             text,
@@ -282,9 +299,12 @@ fn render_run(run: &Run, counts: &Counts, one_host: bool) -> String {
             "result:  unfinished (still running, or fleet was killed)"
         ),
     };
-    let results = run.results();
-    if !results.is_empty() {
-        let _ = writeln!(text, "{}", report::results_table(&results));
+    if !run.hosts.is_empty() {
+        let _ = writeln!(
+            text,
+            "{}",
+            report::results_table_iter(run.hosts.iter().map(|h| &h.result))
+        );
     }
     let _ = writeln!(
         text,
@@ -297,13 +317,14 @@ fn render_run(run: &Run, counts: &Counts, one_host: bool) -> String {
         let _ = writeln!(
             text,
             "no result recorded: {}",
-            clean_line(&waiting.join(", "))
+            clean_line_cow(&waiting.join(", "))
         );
     }
-    text.push_str(&report::session_notes(
-        &results,
+    report::write_session_notes_iter(
+        &mut text,
+        run.hosts.iter().map(|h| &h.result),
         "sessions left running or kept when the run ended (if still there, kill them with `rex -S HOST kill SESSION`):",
-    ));
+    );
     text
 }
 
@@ -318,13 +339,14 @@ fn render_output(text: &str, tail: Option<usize>, file: Option<&str>) -> String 
         let _ = writeln!(
             shown,
             "... {earlier} earlier lines in {} (--full prints them)",
-            clean_line(file.unwrap_or("-"))
+            clean_line_cow(file.unwrap_or("-"))
         );
     }
     for l in cleaned.lines() {
         // `--full` means every character; a tail is a preview, as after `fleet run`.
         let _ = match tail {
             None => writeln!(shown, "{l}"),
+            Some(_) if l.len() <= 300 => writeln!(shown, "{l}"),
             Some(_) => writeln!(shown, "{}", truncate_chars(l, 300)),
         };
     }
