@@ -61,6 +61,7 @@ fleet run --yes --json -- uptime | jq .counts # one JSON document for scripts an
 fleet run --yes --skip-recent 10m -- uptime   # leave out hosts that failed in the last 10 minutes
 fleet status                     # past runs, newest first
 fleet show latest --host db-1    # one run's results and saved output
+fleet health                     # how each host has been doing, failing ones first
 ```
 
 Sample summary from the end-to-end tests:

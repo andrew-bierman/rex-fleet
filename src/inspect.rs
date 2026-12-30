@@ -17,7 +17,7 @@ use crate::sanitize::{clean_text, truncate_chars};
 use crate::store::Store;
 
 /// Version of the JSON documents printed here. Fields may be added without a new one.
-const JSON_VERSION: u32 = 1;
+pub(crate) const JSON_VERSION: u32 = 1;
 
 impl From<Pick> for Fail {
     fn from(p: Pick) -> Self {
@@ -29,18 +29,18 @@ impl From<Pick> for Fail {
 }
 
 /// False when stdout is gone (`fleet show | head`): there is no point in printing more.
-fn out(text: &str) -> bool {
+pub(crate) fn out(text: &str) -> bool {
     std::io::stdout().write_all(text.as_bytes()).is_ok()
 }
 
-fn print_json(doc: &Value) -> Result<(), Fail> {
+pub(crate) fn print_json(doc: &Value) -> Result<(), Fail> {
     let mut text = serde_json::to_string_pretty(doc).map_err(anyhow::Error::from)?;
     text.push('\n');
     out(&text);
     Ok(())
 }
 
-fn note_unreadable(lines: usize) {
+pub(crate) fn note_unreadable(lines: usize) {
     if lines > 0 {
         err(&format!(
             "fleet: note: skipped {lines} line(s) of the run records that are damaged or from a newer fleet\n"
@@ -48,7 +48,7 @@ fn note_unreadable(lines: usize) {
     }
 }
 
-fn local_time(ms: u64) -> String {
+pub(crate) fn local_time(ms: u64) -> String {
     i64::try_from(ms)
         .ok()
         .and_then(|ms| Local.timestamp_millis_opt(ms).single())

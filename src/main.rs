@@ -1,10 +1,10 @@
 use anyhow::Context;
 use clap::Parser;
 use rex_fleet::cli::{Cli, Cmd};
-use rex_fleet::inspect;
 use rex_fleet::report::err;
 use rex_fleet::run::{Fail, run};
 use rex_fleet::sanitize::clean_line;
+use rex_fleet::{health, inspect};
 
 fn main() {
     let cli = match Cli::try_parse() {
@@ -19,7 +19,7 @@ fn main() {
     };
     let done = match cli.command {
         // Only `fleet run` uses async subprocesses; keep `--help`, `--version`,
-        // `fleet status`, and `fleet show` free of Tokio runtime startup overhead.
+        // `fleet status`, `fleet show` and `fleet health` free of Tokio runtime startup overhead.
         Cmd::Run(args) => match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -36,6 +36,7 @@ fn main() {
         },
         Cmd::Status(args) => inspect::status(&args),
         Cmd::Show(args) => inspect::show(&args),
+        Cmd::Health(args) => health::health(&args),
     };
     let code = match done {
         Ok(code) => code,

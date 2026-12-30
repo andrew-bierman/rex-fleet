@@ -46,7 +46,7 @@ Require the installer's `fleet --help ok` line for that prefix and a passing ide
 
 ## Commands and flags
 
-Three commands: `fleet run` runs something, and [`fleet status` and `fleet show`](#past-runs) read past runs back.
+Four commands: `fleet run` runs something, [`fleet status` and `fleet show`](#past-runs) read past runs back, and [`fleet health`](#host-health) sums them up per host.
 
 `fleet run [FLAGS] -- COMMAND`. Several arguments after `--` run exactly as given, with no shell. One string containing spaces runs as `bash -c`. `--dry` shows the exact argv.
 
@@ -113,6 +113,28 @@ fleet status --json | jq '.runs[] | select(.exit != 0) | .run_id'
 The JSON has `v` (1), `state_dir` and `unreadable_lines`. For each run it has `run_id`, `started_ms`, `finished`, `interrupted`, `exit` and `duration_ms` (null until the run finishes), `counts`, `without_result`, `cmd`, `cmd_trunc`, `user` and `host_machine`; `status` puts the runs in `runs`. `show` adds `results`: the [`host_event`](DESIGN.md#records) fields for each host, plus `output`, `output_omitted_lines` and `output_error`. New fields may appear without a change of `v`. Text in the JSON is as recorded, not cleaned for a terminal.
 
 Both exit 0 when they printed something, whatever the run's own result was, 64 for a run or host that is not there, and 70 when the records cannot be read.
+
+### Host health
+
+`fleet health` shows how each host has been doing over recent runs: its newest result, how many results in a row were not `ok` and since when, the share that were `ok`, the median and 95th percentile time of the `ok` ones, and its last failure with the run to look at. Hosts that are failing come first, longest streak on top. Like `status` and `show` it reads the [state directory](#configuration) only, so it does not say whether a host is up right now.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--since DURATION` | `7d` | How far back to look, at most 365 days. |
+| `--hosts SELECTORS` | every host with a result | Only these hosts, written like `--hosts` of `fleet run`. A selector that matches no host with a result in the window is an error (exit 64). |
+| `--check` | off | Exit 1 when any listed host's newest result is not `ok`, or when there are no results to judge by. For cron jobs and scripts. |
+| `--json` | off | Print one JSON document instead. |
+
+The results that count are the ones `--skip-recent` uses: `skipped`, interrupted runs and trouble on this machine are left out. A command that exits nonzero counts as a failure, whether or not the host is to blame. Times cover every command that was run, so compare them only when the runs are alike. A streak that began before the window is counted from the window's start.
+
+```sh
+fleet health --since 24h --check || echo 'a host needs attention'
+fleet health --json | jq -r '.hosts[] | select(.failing) | .host'
+```
+
+The JSON has `v` (1), `state_dir`, `unreadable_lines`, `since_ms`, `until_ms`, `failing` (how many hosts are) and `hosts`. Each host has `host`, `state` and `last_ms` of its newest result, `failing`, `failing_streak`, `failing_since_ms`, `results`, `counts`, `ok_percent` (rounded down), `ok_p50_ms`, `ok_p95_ms`, `last_ok_ms` and `last_failure` (`state`, `at_ms`, `run_id`, `exit_code`, `error`, `error_kind`). What is not known is null. New fields may appear without a change of `v`.
+
+Without `--check` it exits 0 when it printed something, 64 for a usage error and 70 when the records cannot be read.
 
 ### Exit codes
 
