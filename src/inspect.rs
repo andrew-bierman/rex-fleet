@@ -33,8 +33,9 @@ fn out(text: &str) -> bool {
 }
 
 fn print_json(doc: &Value) -> Result<(), Fail> {
-    let text = serde_json::to_string_pretty(doc).map_err(anyhow::Error::from)?;
-    out(&format!("{text}\n"));
+    let mut text = serde_json::to_string_pretty(doc).map_err(anyhow::Error::from)?;
+    text.push('\n');
+    out(&text);
     Ok(())
 }
 
@@ -100,7 +101,7 @@ fn command_line(run: &Run) -> String {
 }
 
 fn run_json(run: &Run, counts: &Counts) -> Value {
-    let start = run.start.clone().unwrap_or_default();
+    let start = run.start.as_ref();
     let finish = run.finish.as_ref();
     json!({
         "run_id": run.run_id,
@@ -111,10 +112,10 @@ fn run_json(run: &Run, counts: &Counts) -> Value {
         "duration_ms": finish.map(|f| f.duration_ms),
         "counts": counts,
         "without_result": run.without_result(),
-        "cmd": run.start.as_ref().map(|s| &s.cmd),
-        "cmd_trunc": start.cmd_trunc,
-        "user": run.start.as_ref().map(|s| &s.user),
-        "host_machine": run.start.as_ref().map(|s| &s.host_machine),
+        "cmd": start.map(|s| &s.cmd),
+        "cmd_trunc": start.is_some_and(|s| s.cmd_trunc),
+        "user": start.map(|s| &s.user),
+        "host_machine": start.map(|s| &s.host_machine),
     })
 }
 
@@ -190,17 +191,23 @@ pub fn show(args: &ShowArgs) -> Result<i32, Fail> {
             .iter()
             .map(|h| host_json(&history, &run.run_id, h, tail))
             .collect();
-        let start = run.start.clone().unwrap_or_default();
+        let start = run.start.as_ref();
         let mut doc = run_json(&run, &counts);
         for (key, value) in [
             ("v", json!(JSON_VERSION)),
             ("state_dir", json!(history.root().display().to_string())),
             ("unreadable_lines", json!(unreadable)),
-            ("parallel", json!(start.parallel)),
-            ("timeout_ms", json!(start.timeout_ms)),
-            ("keep_panes", json!(start.keep_panes)),
-            ("fleet_version", json!(start.fleet_version)),
-            ("rex_version", json!(start.rex_version)),
+            ("parallel", json!(start.map_or(0, |s| s.parallel))),
+            ("timeout_ms", json!(start.map_or(0, |s| s.timeout_ms))),
+            ("keep_panes", json!(start.is_some_and(|s| s.keep_panes))),
+            (
+                "fleet_version",
+                json!(start.and_then(|s| s.fleet_version.as_deref())),
+            ),
+            (
+                "rex_version",
+                json!(start.and_then(|s| s.rex_version.as_deref())),
+            ),
             ("results", json!(results)),
         ] {
             doc[key] = value;
@@ -229,13 +236,15 @@ pub fn show(args: &ShowArgs) -> Result<i32, Fail> {
 /// Narrow the run to one host.
 fn keep_host(run: &mut Run, wanted: &str) -> Result<(), Fail> {
     let is_it = |h: &str| h.eq_ignore_ascii_case(wanted);
-    let known: Vec<String> = run
-        .hosts
-        .iter()
-        .map(|h| h.result.host.clone())
-        .chain(run.without_result().into_iter().map(String::from))
-        .collect();
-    if !known.iter().any(|h| is_it(h)) {
+    let exists = run.hosts.iter().any(|h| is_it(&h.result.host))
+        || run.without_result().into_iter().any(is_it);
+    if !exists {
+        let known: Vec<&str> = run
+            .hosts
+            .iter()
+            .map(|h| h.result.host.as_str())
+            .chain(run.without_result())
+            .collect();
         return Err(Fail::Usage(format!(
             "run {} has no host {wanted:?}; it has: {}",
             run.run_id,
@@ -298,17 +307,13 @@ fn render_run(run: &Run, counts: &Counts, one_host: bool) -> String {
     text
 }
 
-/// The last `tail` lines (all when `None`), and how many came before them.
-fn last_lines(text: &str, tail: Option<usize>) -> (Vec<&str>, usize) {
-    let lines: Vec<&str> = text.lines().collect();
-    let from = tail.map_or(0, |n| lines.len().saturating_sub(n));
-    (lines[from..].to_vec(), from)
-}
-
 fn render_output(text: &str, tail: Option<usize>, file: Option<&str>) -> String {
-    let text = clean_text(text);
-    let (lines, earlier) = last_lines(&text, tail);
-    let mut shown = String::new();
+    let (slice, earlier) = match tail {
+        None => (text, 0),
+        Some(n) => report::tail_slice(text, n),
+    };
+    let cleaned = clean_text(slice);
+    let mut shown = String::with_capacity(cleaned.len() + 64);
     if earlier > 0 {
         let _ = writeln!(
             shown,
@@ -316,7 +321,7 @@ fn render_output(text: &str, tail: Option<usize>, file: Option<&str>) -> String 
             clean_line(file.unwrap_or("-"))
         );
     }
-    for l in lines {
+    for l in cleaned.lines() {
         // `--full` means every character; a tail is a preview, as after `fleet run`.
         let _ = match tail {
             None => writeln!(shown, "{l}"),
@@ -336,12 +341,18 @@ fn host_json(history: &History, run_id: &str, h: &HostRecord, tail: Option<usize
     }
     let (output, omitted, error) = match history.output(run_id, &h.result) {
         Ok(None) => (None, 0, None),
-        Ok(Some(text)) if tail.is_none() => (Some(text), 0, None),
-        Ok(Some(text)) => {
-            let (lines, earlier) = last_lines(&text, tail);
-            let kept: String = lines.iter().map(|l| format!("{l}\n")).collect();
-            (Some(kept), earlier, None)
-        }
+        Ok(Some(text)) => match tail {
+            None => (Some(text), 0, None),
+            Some(n) => {
+                let (slice, earlier) = report::tail_slice(&text, n);
+                let mut kept = String::with_capacity(slice.len() + 1);
+                for line in slice.lines() {
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
+                (Some(kept), earlier, None)
+            }
+        },
         Err(why) => (None, 0, Some(why)),
     };
     doc["output"] = json!(output);
