@@ -2,7 +2,7 @@
 
 ## How it works
 
-`fleet` drives the `rex` CLI. It reads the host list (`rex hosts list --json`) and checks reachability once (`rex hosts check --json`). For each reachable host it opens a terminal block (`rex -S HOST new ... --keep-open -- COMMAND`), waits for it (`rex wait`), captures the output (`rex capture`) and kills the session (`rex kill`). Rex's Tailscale support is the transport. There is no SSH layer.
+`fleet` drives the `rex` CLI. It reads the host list (`rex hosts list --json`) and checks reachability once (`rex hosts check --json`). For each reachable host it opens a terminal block (`rex -S HOST new ... --keep-open -- COMMAND`), waits for it (`rex wait`), captures the output (`rex capture`) and kills the session (`rex kill`). Rex's Tailscale support is the transport. There is no SSH layer. A connection lost while waiting is re-attached up to three times while the host still lists the session, and a failed capture is retried once; the command itself is never re-run.
 
 Safety rules:
 
@@ -20,7 +20,8 @@ Full design, classification table and prior art: [DESIGN.md](DESIGN.md).
 
 Known limits:
 
-- One command per run. No stdin, file transfer, retries or per-host arguments. Each host runs the command once.
+- One command per run. No stdin, file transfer, command retries or per-host arguments. Each host runs the command once.
+- If a connection lost while waiting is still down after three re-attaches, or the host stops answering or no longer lists the session, the host is `failed` with `error_kind: transport`. Its exit code is unknown, so `fleet` kills the session even though the command may still be running. On a link that keeps dropping, that report comes up to about 3 seconds later, plus the time the checks and repeated waits take.
 - Output is what the terminal block shows, with stdout and stderr merged. Full-screen programs show only their current screen. Rex drops the oldest scrollback lines on very long output, so `fleet` keeps the tail and flags `truncated`. Redirect long output to a file in the command.
 - If `fleet` is killed with SIGKILL, the machine dies or a kill call fails, a session can be left on a host. `rex -S HOST ls` lists it and `rex -S HOST kill SESSION` removes it. `fleet` labels its sessions `fleet-<random>-<n>`, one per host.
 - If `rex new` fails or times out on our side, the server may still have created a session. `fleet` looks for it by label and kills it. If that fails, or `FLEET_SESSION_LABEL` is set (another session may share that label), the summary prints a WARNING with the manual commands. A session that appears after that look is not covered.
