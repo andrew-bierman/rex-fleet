@@ -54,6 +54,7 @@ Four commands: `fleet run` runs something, [`fleet status` and `fleet show`](#pa
 | --- | --- | --- |
 | `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A comma inside braces separates glob alternates (`web-{1,2}`; whitespace around an alternate is ignored). A selector that matches nothing is an error before anything runs. |
 | `--exclude SELECTORS` | none | Leave these hosts out, written like `--hosts` and applied after it. They are not probed, reported or counted, so they do not change the exit code. A selector that matches no host Rex lists is an error, so a typo cannot run the command on the host it was meant to spare. Leaving no host at all is refused (exit 64); with `--dry` it is an empty plan. |
+| `--retry RUN` | off | Run only on the hosts that did not finish `ok` in a past run: `failed`, `unreachable`, `timeout`, `skipped` (such as those `--canary` held back), interrupted or without a result. `RUN` is `latest`, a run id or the start of one, as for [`fleet show`](#past-runs). See [Retry a run](#retry-a-run). Cannot be combined with `--skip-recent`, which would leave out the same hosts. |
 | `--skip-recent DURATION` | off | Skip a host whose newest result in the last DURATION was `failed`, `unreachable` or `timeout`, whatever the command was. A host that has finished `ok` since then runs again. The skipped host is not probed, so a dead one no longer costs a `--check-timeout`. It is reported as `skipped` with the failure's age and run id, which makes the exit code 2 (64 when no host is left). Results that say nothing about the host do not count: `skipped`, interrupted, or trouble on this machine such as a reachability check that did not run. So a skipped host is tried again once DURATION has passed. The failures come from the [state directory](#configuration) on this machine. |
 | `--timeout DURATION` | `60s` | How long to wait for the command on each host. On expiry the host is `timeout` and its session is killed. Durations are more than zero and at most 7 days. |
 | `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). `rex` enforces it; if it does not answer, fleet gives up 5 seconds later. |
@@ -78,15 +79,28 @@ fleet run --yes -- bash -c 'journalctl -u tailscaled --since -1h > ~/ts.log; wc 
 
 Do not put secrets on the command line. Arguments are visible in `ps` on the host, and those not recognised as secrets are saved in the run records. A command that looks like it carries a secret is flagged by `--dry` and refused on a real run unless you pass `--allow-secret-args`. Even then the flagged arguments are written as `<redacted>` in the records.
 
+### Retry a run
+
+```sh
+fleet run --yes --canary 1 -- ./upgrade.sh       # web-1 fails, so the others are held back
+fleet run --yes --retry latest -- ./upgrade.sh   # web-1 and the others, not hosts already done
+```
+
+- The command is not taken from the past run, whose record may be cut or redacted: type it again, or a corrected one. A line on stderr says which run was picked, how old it is and what it ran, since `latest` is the newest run of any command.
+- The hosts of that run are narrowed further by `--hosts` and `--exclude`. The past run is not changed, and `latest` then means the retry, so repeating the same line goes on with whatever is still not `ok`.
+- A host that Rex no longer lists is `skipped` (`error_kind: not_listed`), which makes the exit code 2. Leave it out with `--exclude`.
+- "Not `ok`" does not mean "did not run": a host that timed out or lost its connection may have run some or all of the command, or still be running it.
+- It is refused (exit 64) when no host is left to retry, when the run has no recorded end and may still be going, and when its records do not name all of its hosts.
+
 ### JSON output of `fleet run`
 
 ```sh
 fleet run --yes --json -- uptime | jq -r '.hosts[] | select(.state != "ok") | .host'
 ```
 
-A run prints `v` (1), `dry` (false), `run_id`, `state_dir`, `exit` (the process's own exit code), `interrupted`, `duration_ms`, `counts`, `hosts` and `kept_sessions` (`host` and `session` of each one left open). Each entry of `hosts` has the [`host_event`](DESIGN.md#records) fields plus `output`, the last `--tail` lines, and `output_omitted_lines`; `fleet show RUN --full --json` has the rest.
+A run prints `v` (1), `dry` (false), `run_id`, `retry_of` (the run id `--retry` picked, or null), `state_dir`, `exit` (the process's own exit code), `interrupted`, `duration_ms`, `counts`, `hosts` and `kept_sessions` (`host` and `session` of each one left open). Each entry of `hosts` has the [`host_event`](DESIGN.md#records) fields plus `output`, the last `--tail` lines, and `output_omitted_lines`; `fleet show RUN --full --json` has the rest.
 
-With `--dry` it prints `v`, `dry` (true), `cmd`, `wrapped` (true when a script string became `bash -c`), `rex_version`, `timeout_ms`, `check_timeout_ms`, `parallel`, `canary` (null without the flag, or when no host would be held back), `max_output` (bytes), `keep_panes`, `secret_warnings` and `hosts`: `host`, `action` (`run`, `unreachable` or `skipped`), `canary` (true when it runs first), `error` and `error_kind`. Arguments that look like secrets are `<redacted>` in `cmd`.
+With `--dry` it prints `v`, `dry` (true), `cmd`, `wrapped` (true when a script string became `bash -c`), `rex_version`, `timeout_ms`, `check_timeout_ms`, `parallel`, `canary` (null without the flag, or when no host would be held back), `max_output` (bytes), `keep_panes`, `secret_warnings`, `retry_of` and `hosts`: `host`, `action` (`run`, `unreachable` or `skipped`), `canary` (true when it runs first), `error` and `error_kind`. Arguments that look like secrets are `<redacted>` in `cmd`.
 
 The plan is not repeated on stderr unless it is needed: to answer the confirmation, or to see why every host was skipped. Warnings and errors still go to stderr. When fleet refuses to run, fails internally or is interrupted before the run starts, or a second signal ends it, stdout is empty, so check the exit code (64, 70 or 130) before parsing. New fields may appear without a change of `v`. Text is not cleaned for a terminal.
 

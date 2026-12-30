@@ -24,6 +24,7 @@ use crate::report::{
     Disposition, PlanView, Planned, err, render_dry_run, render_plan, render_summary,
 };
 use crate::result::{Counts, ErrorKind, HostResult, State};
+use crate::retry::Retry;
 use crate::rex::{EXPECTED_API_REVISION, RexClient, whole_secs};
 use crate::run_json;
 use crate::safety;
@@ -156,6 +157,14 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         .unwrap_or_else(|| "rex".into());
     let rex = RexClient::new(bin.into(), args.call_timeout);
     let early = EarlySignals::watch()?;
+    let retry = match &args.retry {
+        None => None,
+        Some(wanted) => {
+            let history = History::new(Store::default_dir()?);
+            Some(Retry::load(&history, wanted, now_ms())?)
+        }
+    };
+    let retry_of = retry.as_ref().map(|r| r.run_id.as_str());
 
     let Some(info) = early.or_interrupted(rex.info()).await else {
         return interrupted_early();
@@ -176,10 +185,13 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
         )
     });
 
-    let Some(planned) = early.or_interrupted(plan_hosts(&rex, &args)).await else {
+    let Some(planned) = early
+        .or_interrupted(plan_hosts(&rex, &args, retry.as_ref()))
+        .await
+    else {
         return interrupted_early();
     };
-    // `None`: Rex lists no hosts at all. An empty list: `--exclude` left none of them.
+    // `None`: Rex lists no hosts at all. An empty list: `--exclude` or `--retry` left none.
     let planned = planned?;
     let any_listed = planned.is_some();
     let planned = planned.unwrap_or_default();
@@ -215,12 +227,15 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
             max_output: args.max_output,
             keep_panes: args.keep_panes,
             secret_warnings: &secret_hits,
+            retry_of,
             hosts: &planned,
         }));
     };
 
     if planned.is_empty() {
-        let msg = if any_listed {
+        let msg = if any_listed && retry.is_some() {
+            "--hosts and --exclude leave no host to retry.\n"
+        } else if any_listed {
             "--exclude leaves no host to run on.\n"
         } else {
             "Rex lists no hosts on this machine (`rex hosts list`), so there is nothing to run on.\n"
@@ -389,6 +404,7 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
     if args.json {
         out_json(&run_json::finished(&run_json::Finished {
             run_id: &run_id,
+            retry_of,
             state_dir: store.root(),
             exit,
             interrupted,
@@ -410,7 +426,11 @@ pub async fn run(args: RunArgs) -> Result<i32, Fail> {
 }
 
 /// Every selected host and what will happen to it; `None` when Rex lists no hosts to select from.
-async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Option<Vec<Planned>>, Fail> {
+async fn plan_hosts(
+    rex: &RexClient,
+    args: &RunArgs,
+    retry: Option<&Retry>,
+) -> Result<Option<Vec<Planned>>, Fail> {
     let listed = rex.hosts_list().await.map_err(Fail::Internal)?;
     if listed.guard_expired {
         return Err(Fail::Internal(anyhow!(
@@ -423,7 +443,16 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Option<Vec<Planne
             describe(&listed.stderr, listed.code)
         )));
     }
-    let all = hosts::parse_hosts_list(&listed.stdout_text()).map_err(Fail::Internal)?;
+    let mut all = hosts::parse_hosts_list(&listed.stdout_text()).map_err(Fail::Internal)?;
+    // Added before the selection, so `--hosts` and `--exclude` can name these too.
+    let mut unlisted = HashSet::new();
+    if let Some(retry) = retry
+        && !all.is_empty()
+    {
+        let gone = retry.unlisted(&all);
+        unlisted.extend(gone.iter().map(|h| h.label.clone()));
+        all.extend(gone);
+    }
     let excluded = match &args.exclude {
         Some(raw) if !all.is_empty() => excluded_labels(&all, raw)?,
         _ => HashSet::new(),
@@ -436,7 +465,7 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Option<Vec<Planne
             hosts::select(&all, &selectors).map_err(|e| Fail::Usage(e.to_string()))?
         }
     };
-    selected.retain(|h| !excluded.contains(&h.label));
+    selected.retain(|h| !excluded.contains(&h.label) && retry.is_none_or(|r| r.includes(&h.label)));
 
     // A label that repeats an earlier one, ignoring case (the reachability map is lowercased),
     // is skipped rather than merged into it.
@@ -452,7 +481,12 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Option<Vec<Planne
     let valid: Vec<String> = selected
         .iter()
         .zip(&dup)
-        .filter(|(h, d)| valid_label(&h.label) && !**d && recent(&h.label).is_none())
+        .filter(|(h, d)| {
+            valid_label(&h.label)
+                && !**d
+                && !unlisted.contains(&h.label)
+                && recent(&h.label).is_none()
+        })
         .map(|(h, _)| h.label.clone())
         .collect();
     let reach = reachability(rex, &valid, args).await;
@@ -484,6 +518,16 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Option<Vec<Planne
                     disposition: Disposition::Skipped {
                         kind: ErrorKind::DuplicateLabel,
                         detail: "another selected host has this label, ignoring case".into(),
+                    },
+                };
+            }
+            if unlisted.contains(&h.label) {
+                return Planned {
+                    label: h.label.clone(),
+                    real: h.label,
+                    disposition: Disposition::Skipped {
+                        kind: ErrorKind::NotListed,
+                        detail: "in the run to retry, but no longer in rex hosts list".into(),
                     },
                 };
             }

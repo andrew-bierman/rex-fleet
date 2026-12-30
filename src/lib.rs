@@ -12,6 +12,7 @@ pub mod recent;
 pub mod records;
 pub mod report;
 pub mod result;
+pub mod retry;
 pub mod rex;
 pub mod run;
 pub mod run_json;

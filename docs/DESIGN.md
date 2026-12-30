@@ -16,6 +16,7 @@ Rex has no remote-exec primitive in config: a Lua action's `rex.exec` has 30 sec
 fleet run [flags] -- COMMAND
   prepare + safety      empty command? secret-looking args? one string -> bash -c
   rex hosts list        -> selection (labels/globs) -> invalid labels become skipped
+  --retry?              keeps hosts not ok in that run; one Rex no longer lists becomes skipped
   --exclude?            drops matching hosts from the selection; one matching nothing -> exit 64
   --skip-recent?        hosts whose newest recorded result failed become skipped
   rex hosts check       -> only "reachable" survives; unreadable output fails closed
@@ -88,6 +89,10 @@ If `new` still fails to return cleanly (guard timeout, nonzero exit, unreadable 
 
 `--canary N` (`src/canary.rs`) is two fan-outs in a row over the hosts that are due to run: the first N, then the rest. The second starts only when every result of the first is `ok`; a failure, a timeout or trouble on this machine all hold it back, because none of them shows that the command is safe. Hosts held back are `skipped` with `canary_failed`, so `--skip-recent` and `fleet health` do not blame them. Both waves share the cancel token and the session registry, so signals work as in a run without the flag. Canary sessions are labelled `fleet-<random>-canary-<n>`: each fan-out numbers its hosts from 1, and no two hosts of a run may share a label.
 
+### Retry
+
+`--retry RUN` (`src/retry.rs`) takes hosts, never the command, from a past run's records: the recorded command may be cut or redacted, and a fixed command is the usual reason to retry. It fails closed where the records leave doubt. A run with no `run_finish` may still be running, and its hosts would get the command twice. A run whose final counts exceed the hosts its records name has lost some. Hosts Rex no longer lists stay in the plan as `skipped` with `not_listed`, so a retry that could not reach every owed host does not exit 0.
+
 ### Records
 
 Directory `$REX_FLEET_DIR`, default `${XDG_STATE_HOME:-~/.local/state}/rex-fleet/` (the `directories` crate); directories 0700, files 0600.
@@ -99,7 +104,7 @@ out/<run_id>/<host>.txt        captured output, referenced by output_ref (relati
 
 Each line is one JSON object written with a single `write(2)` to an `O_APPEND` file and kept under 4 KiB (the command is cut to 2000 bytes first, then error text, then the host list, which sets `hosts_selected_trunc`). Common fields: `v` (1), `kind`, `source` (`rex-fleet`), `ts` (epoch ms), `run_id` (a ULID), `host_machine`. Readers ignore unknown fields and kinds; fleet only adds fields and bumps `v` for a breaking change.
 
-`host_event` (`event: "finished"`, one per host): `host`, `state` (`ok|failed|unreachable|timeout|skipped`), `exit_code` (null unless the child's status is known), `duration_ms` (from just before `new` to just after `wait` returns), `output_ref`, `output_bytes`, `truncated`, `scrollback_possibly_dropped`, `error` (one sanitised line under 300 characters), `error_kind`, `session`, `block`, `killed`, `kill_error`. `orphans_killed` (ids found by label and killed after a `new` that did not return cleanly), `orphan_warning`. `error_kind` values: `unreachable`, `check_unparsed`, `check_failed`, `not_checked`, `invalid_label`, `duplicate_label`, `recent_failure`, `canary_failed`, `transport`, `protocol`, `cap`, `closed`, `timeout`, `capture`, `store`, `interrupted`, `signal` (the command was ended by a signal; `exit_code` is -1), `internal`. The non-terminal events `spawned` and `cleaned_up` are not emitted in v0.
+`host_event` (`event: "finished"`, one per host): `host`, `state` (`ok|failed|unreachable|timeout|skipped`), `exit_code` (null unless the child's status is known), `duration_ms` (from just before `new` to just after `wait` returns), `output_ref`, `output_bytes`, `truncated`, `scrollback_possibly_dropped`, `error` (one sanitised line under 300 characters), `error_kind`, `session`, `block`, `killed`, `kill_error`. `orphans_killed` (ids found by label and killed after a `new` that did not return cleanly), `orphan_warning`. `error_kind` values: `unreachable`, `check_unparsed`, `check_failed`, `not_checked`, `invalid_label`, `duplicate_label`, `recent_failure`, `canary_failed`, `not_listed`, `transport`, `protocol`, `cap`, `closed`, `timeout`, `capture`, `store`, `interrupted`, `signal` (the command was ended by a signal; `exit_code` is -1), `internal`. The non-terminal events `spawned` and `cleaned_up` are not emitted in v0.
 
 `fleet status` and `fleet show` (`src/history.rs`, `src/inspect.rs`) read these files back and never write. A run is put together from every line with its `run_id`, so one that crosses midnight is whole. The id is a ULID and carries the start time, which bounds the day files a lookup reads. An unusable line is counted, never fatal. `output_ref` is treated as untrusted: only the path fleet itself would have written, `out/<run_id>/<host>.txt`, is opened, and not through a link. `fleet health` (`src/health.rs`) reads them the same way and groups the results by host; it counts the results `--skip-recent` counts, so the two agree on which hosts are failing.
 

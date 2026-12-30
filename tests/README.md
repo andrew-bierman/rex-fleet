@@ -1,6 +1,6 @@
 # Tests
 
-- `mise run test`: unit tests in `src/`, `tests/cli.rs` (help and argument handling, no Rex needed), `tests/safety.rs` (the secrets refusal, no Rex needed), `tests/stub_e2e.rs` (whole runs against a scripted stand-in for `rex`, no Rex needed), `tests/canary.rs` (`--canary`, the same way), `tests/history.rs` (`fleet status` and `fleet show` over records from such runs) and `tests/docs.rs` (README and DESIGN lint).
+- `mise run test`: unit tests in `src/`, `tests/cli.rs` (help and argument handling, no Rex needed), `tests/safety.rs` (the secrets refusal, no Rex needed), `tests/stub_e2e.rs` (whole runs against a scripted stand-in for `rex`, no Rex needed), `tests/canary.rs` (`--canary`, the same way), `tests/retry.rs` (`--retry`, the same way), `tests/history.rs` (`fleet status` and `fleet show` over records from such runs) and `tests/docs.rs` (README and DESIGN lint).
 - `mise run test:lua`: `tests/lua/setup_test.lua`, the Amber shim (needs `luajit`, no Rex).
 - `mise run test:e2e` (`scripts/e2e`): everything that needs `rex` on `PATH`. It fails when `rex` is missing.
   - `tests/e2e.rs`: real `fleet` and `rex` with fixture host lists, for failures a healthy server will not produce. Run alone with `cargo test`, it skips with a message when `rex` is missing.
