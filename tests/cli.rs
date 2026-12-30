@@ -36,6 +36,7 @@ fn run_help_lists_every_flag_and_the_exit_codes() {
     for flag in [
         "--hosts",
         "--exclude",
+        "--retry",
         "--skip-recent",
         "--timeout",
         "--check-timeout",

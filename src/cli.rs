@@ -124,6 +124,10 @@ pub struct RunArgs {
     #[arg(long, value_name = "SELECTORS")]
     pub exclude: Option<String>,
 
+    /// Only the hosts that did not finish ok in a past run: `latest`, a run id or the start of one
+    #[arg(long, value_name = "RUN", conflicts_with = "skip_recent")]
+    pub retry: Option<String>,
+
     /// Skip hosts whose newest result in the last DURATION was failed, unreachable or timeout
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     pub skip_recent: Option<Duration>,

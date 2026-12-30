@@ -37,6 +37,8 @@ pub enum ErrorKind {
     RecentFailure,
     /// Held back by `--canary`: a host that ran first did not finish ok.
     CanaryFailed,
+    /// Due for `--retry`, but Rex no longer lists it.
+    NotListed,
     Transport,
     Protocol,
     Cap,

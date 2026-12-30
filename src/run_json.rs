@@ -27,6 +27,8 @@ pub struct Plan<'a> {
     pub max_output: usize,
     pub keep_panes: bool,
     pub secret_warnings: &'a [String],
+    /// The run `--retry` took its hosts from.
+    pub retry_of: Option<&'a str>,
     pub hosts: &'a [Planned],
 }
 
@@ -65,6 +67,7 @@ pub fn plan(p: &Plan) -> Value {
         "max_output": p.max_output,
         "keep_panes": p.keep_panes,
         "secret_warnings": p.secret_warnings,
+        "retry_of": p.retry_of,
         "hosts": hosts,
     })
 }
@@ -72,6 +75,8 @@ pub fn plan(p: &Plan) -> Value {
 /// A finished (or interrupted) run.
 pub struct Finished<'a> {
     pub run_id: &'a str,
+    /// The run `--retry` took its hosts from.
+    pub retry_of: Option<&'a str>,
     pub state_dir: &'a Path,
     pub exit: i32,
     pub interrupted: bool,
@@ -97,6 +102,7 @@ pub fn finished(f: &Finished) -> Value {
         "v": JSON_VERSION,
         "dry": false,
         "run_id": f.run_id,
+        "retry_of": f.retry_of,
         "state_dir": f.state_dir.display().to_string(),
         "exit": f.exit,
         "interrupted": f.interrupted,
@@ -150,6 +156,7 @@ mod tests {
         let counts = Counts::of(results);
         finished(&Finished {
             run_id: "RUN",
+            retry_of: None,
             state_dir: Path::new("/s"),
             exit: counts.exit_code(),
             interrupted: false,
