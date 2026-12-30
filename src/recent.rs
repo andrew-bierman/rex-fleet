@@ -27,13 +27,17 @@ impl Failure {
     pub fn describe(&self, now_ms: u64) -> String {
         let secs = now_ms.saturating_sub(self.at) / 1000;
         // Two units would be noise in a table cell: `1h 59m 3s` is `1h`.
-        let ago = match secs {
-            0..60 => format!("{secs}s"),
-            60..3600 => format!("{}m", secs / 60),
-            3600..86_400 => format!("{}h", secs / 3600),
-            _ => format!("{}d", secs / 86_400),
+        let (n, unit) = match secs {
+            0..60 => (secs, 's'),
+            60..3600 => (secs / 60, 'm'),
+            3600..86_400 => (secs / 3600, 'h'),
+            _ => (secs / 86_400, 'd'),
         };
-        format!("{} {ago} ago in run {}", self.state.as_str(), self.run_id)
+        format!(
+            "{} {n}{unit} ago in run {}",
+            self.state.as_str(),
+            self.run_id
+        )
     }
 }
 
@@ -56,25 +60,40 @@ pub fn failures(
     let since = now_ms.saturating_sub(window);
     let loaded = history.since(since)?;
     let mut newest: HashMap<String, Failure> = HashMap::new();
+    let mut key_buf = String::new();
     for run in loaded.newest_first() {
         for h in &run.hosts {
             // A record from the future (the clock was set back) has no known age.
             if h.ts < since || h.ts > now_ms || !tells_about_the_host(h) {
                 continue;
             }
-            let seen = Failure {
-                state: h.result.state,
-                at: h.ts,
-                run_id: run.run_id.clone(),
+            // Reuse a single scratch buffer for mixed-case labels so older or duplicate
+            // records for an already-seen host perform zero heap allocations.
+            let key = if h.result.host.bytes().any(|b| b.is_ascii_uppercase()) {
+                key_buf.clear();
+                key_buf.push_str(&h.result.host);
+                key_buf.make_ascii_lowercase();
+                key_buf.as_str()
+            } else {
+                h.result.host.as_str()
             };
-            newest
-                .entry(h.result.host.to_ascii_lowercase())
-                .and_modify(|f| {
-                    if seen.at > f.at {
-                        *f = seen.clone();
-                    }
-                })
-                .or_insert(seen);
+            if let Some(f) = newest.get_mut(key) {
+                if h.ts > f.at {
+                    f.state = h.result.state;
+                    f.at = h.ts;
+                    f.run_id.clear();
+                    f.run_id.push_str(&run.run_id);
+                }
+            } else {
+                newest.insert(
+                    key.to_owned(),
+                    Failure {
+                        state: h.result.state,
+                        at: h.ts,
+                        run_id: run.run_id.clone(),
+                    },
+                );
+            }
         }
     }
     newest.retain(|_, f| f.state != State::Ok);
@@ -209,5 +228,61 @@ mod tests {
                 format!("timeout {ago} ago in run RUN")
             );
         }
+    }
+
+    #[test]
+    fn future_records_are_ignored_and_newer_mixed_case_updates_in_place() {
+        let root = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/rex-fleet/tmp");
+        fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("recent-mixed-")
+            .tempdir_in(root)
+            .unwrap();
+        let store = crate::store::Store::open(tmp.path().to_path_buf()).unwrap();
+        // Same run id carries an older failure, a newer timeout under different casing,
+        // and a future `ok` record that must be ignored.
+        let run_old = ulid::Ulid::from_parts(NOW - 8 * MIN, 1).to_string();
+        let run_new = ulid::Ulid::from_parts(NOW - 2 * MIN, 2).to_string();
+        for (ts, run, host, state) in [
+            (NOW - 8 * MIN, run_old.as_str(), "Web-1", "failed"),
+            (NOW - 2 * MIN, run_new.as_str(), "WEB-1", "timeout"),
+            (NOW + 5 * MIN, run_new.as_str(), "web-1", "ok"),
+        ] {
+            let line = json!({
+                "v": 1, "kind": "host_event", "event": "finished", "ts": ts,
+                "run_id": run, "host": host, "state": state,
+            });
+            store.append(ts, &line).unwrap();
+        }
+        let found = failures(
+            &History::new(tmp.path().to_path_buf()),
+            Duration::from_millis(10 * MIN),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        let f = &found["web-1"];
+        assert_eq!(f.state, State::Timeout);
+        assert_eq!(f.at, NOW - 2 * MIN);
+        assert_eq!(f.run_id, run_new);
+    }
+
+    #[test]
+    fn many_repeated_events_keep_the_newest_state_per_host() {
+        let rows: Vec<(u64, &str, &str, Option<&str>)> = (1..=200)
+            .flat_map(|i| {
+                let ago = (i % 9) + 1;
+                [
+                    (ago, "alpha", if ago == 1 { "ok" } else { "failed" }, None),
+                    (
+                        ago,
+                        "BRAVO",
+                        if ago == 1 { "timeout" } else { "ok" },
+                        Some("timeout"),
+                    ),
+                ]
+            })
+            .collect();
+        assert_eq!(failing(&rows, 10), ["bravo"]);
     }
 }
