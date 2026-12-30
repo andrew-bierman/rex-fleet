@@ -5,6 +5,7 @@
 //! a line that cannot be used is counted and skipped.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -43,6 +44,126 @@ pub struct Finish {
     pub counts: Counts,
     pub exit: i32,
     pub interrupted: bool,
+}
+
+/// Just the fields needed to route a line, borrowed from the line itself.
+/// Anything that cannot be borrowed (an escape, or an unusual field type) falls
+/// back to `add_slow`, which parses through `Value` exactly as before.
+#[derive(Debug, Deserialize)]
+struct Header<'a> {
+    v: u64,
+    #[serde(borrow)]
+    run_id: &'a str,
+    #[serde(borrow)]
+    kind: &'a str,
+    #[serde(default, borrow)]
+    event: Option<&'a str>,
+}
+
+/// Borrowed form of `Start`, used to validate records that are then dropped.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StartRef<'a> {
+    ts: u64,
+    #[serde(borrow)]
+    host_machine: &'a str,
+    #[serde(borrow)]
+    user: &'a str,
+    #[serde(borrow)]
+    cmd: Vec<&'a str>,
+    cmd_trunc: bool,
+    #[serde(borrow)]
+    hosts_selected: Vec<&'a str>,
+    hosts_selected_trunc: bool,
+    parallel: u64,
+    timeout_ms: u64,
+    keep_panes: bool,
+    #[serde(borrow)]
+    fleet_version: Option<&'a str>,
+    #[serde(borrow)]
+    rex_version: Option<&'a str>,
+}
+
+impl StartRef<'_> {
+    fn owned(self) -> Start {
+        Start {
+            ts: self.ts,
+            host_machine: self.host_machine.into(),
+            user: self.user.into(),
+            cmd: self.cmd.into_iter().map(str::to_owned).collect(),
+            cmd_trunc: self.cmd_trunc,
+            hosts_selected: self.hosts_selected.into_iter().map(str::to_owned).collect(),
+            hosts_selected_trunc: self.hosts_selected_trunc,
+            parallel: self.parallel,
+            timeout_ms: self.timeout_ms,
+            keep_panes: self.keep_panes,
+            fleet_version: self.fleet_version.map(str::to_owned),
+            rex_version: self.rex_version.map(str::to_owned),
+        }
+    }
+}
+
+/// Borrowed form of a host event. Validation and the kept-record path share it.
+#[derive(Debug, Deserialize)]
+struct EventRef<'a> {
+    #[serde(borrow)]
+    host: &'a str,
+    state: State,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default, borrow)]
+    output_ref: Option<&'a str>,
+    #[serde(default)]
+    output_bytes: u64,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    scrollback_possibly_dropped: bool,
+    #[serde(default, borrow)]
+    error: Option<&'a str>,
+    /// Kept as JSON: a kind this version does not know must not lose the event.
+    #[serde(default)]
+    error_kind: Value,
+    #[serde(default, borrow)]
+    session: Option<&'a str>,
+    #[serde(default, borrow)]
+    block: Option<&'a str>,
+    #[serde(default)]
+    killed: bool,
+    #[serde(default, borrow)]
+    kill_error: Option<&'a str>,
+    #[serde(default, borrow)]
+    orphans_killed: Vec<&'a str>,
+    #[serde(default, borrow)]
+    orphan_warning: Option<&'a str>,
+}
+
+impl EventRef<'_> {
+    fn host_record(self, raw: Value) -> HostRecord {
+        HostRecord {
+            ts: raw.get("ts").and_then(Value::as_u64).unwrap_or(0),
+            result: HostResult {
+                exit_code: self.exit_code,
+                duration_ms: self.duration_ms,
+                output_ref: self.output_ref.map(str::to_owned),
+                output_bytes: self.output_bytes,
+                truncated: self.truncated,
+                scrollback_possibly_dropped: self.scrollback_possibly_dropped,
+                error: self.error.map(str::to_owned),
+                error_kind: serde_json::from_value(self.error_kind).ok(),
+                session: self.session.map(str::to_owned),
+                block: self.block.map(str::to_owned),
+                killed: self.killed,
+                kill_error: self.kill_error.map(str::to_owned),
+                orphans_killed: self.orphans_killed.into_iter().map(str::to_owned).collect(),
+                orphan_warning: self.orphan_warning.map(str::to_owned),
+                ..HostResult::new(self.host, self.state)
+            },
+            raw,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,6 +271,43 @@ impl Run {
     }
 }
 
+/// Walk a file's lines from the end without reading the whole file into memory.
+/// Calls `visit` on each line without its trailing newline; stops when it returns true.
+fn for_each_line_reverse(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> Result<()> {
+    const CHUNK: u64 = 256 * 1024;
+    let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?
+        .len();
+    let mut pos = len;
+    let mut carry: Vec<u8> = Vec::new();
+    while pos > 0 {
+        let start = pos.saturating_sub(CHUNK);
+        let n = (pos - start) as usize;
+        let mut buf = vec![0u8; n + carry.len()];
+        file.seek(SeekFrom::Start(start))
+            .with_context(|| format!("reading {}", path.display()))?;
+        file.read_exact(&mut buf[..n])
+            .with_context(|| format!("reading {}", path.display()))?;
+        buf[n..].copy_from_slice(&carry);
+        let mut end = buf.len();
+        while let Some(nl) = buf[..end].iter().rposition(|b| *b == b'\n') {
+            let line = &buf[nl + 1..end];
+            if !line.is_empty() && visit(line) {
+                return Ok(());
+            }
+            end = nl;
+        }
+        carry = buf[..end].to_vec();
+        pos = start;
+    }
+    if !carry.is_empty() {
+        visit(&carry);
+    }
+    Ok(())
+}
+
 fn id_time_ms(run_id: &str) -> u64 {
     Ulid::from_string(run_id).map_or(0, |u| u.timestamp_ms())
 }
@@ -166,6 +324,8 @@ fn first_day(ms: u64) -> Option<NaiveDate> {
 pub struct Loaded {
     /// Keyed by run id. Ids are ULIDs, so this order is also the order the runs began in.
     runs: BTreeMap<String, Run>,
+    /// Keep only this many newest runs. `None` keeps every run.
+    keep: Option<usize>,
     /// Lines that are not whole records of a version this build reads.
     pub unreadable: usize,
 }
@@ -202,37 +362,142 @@ impl Loaded {
         Ok(())
     }
 
-    /// `None` when the line cannot be used. An unknown kind is fine, and ignored.
-    fn add(&mut self, line: &str) -> Option<()> {
+    /// Read a day file from the end until `limit` runs have their start, then stop.
+    /// Records are appended start-first, so nothing older can enter the newest `limit`.
+    fn read_recent_tail(&mut self, path: &Path, limit: usize) -> Result<()> {
+        let mut starts = 0usize;
+        for_each_line_reverse(path, |bytes| {
+            let line = String::from_utf8_lossy(bytes);
+            if line.trim().is_empty() {
+                return false;
+            }
+            match self.add(&line) {
+                None => self.unreadable += 1,
+                Some(true) => {
+                    starts += 1;
+                    if starts >= limit {
+                        return true;
+                    }
+                }
+                Some(false) => {}
+            }
+            false
+        })?;
+        Ok(())
+    }
+
+    /// True when this record's run belongs in the bounded newest set.
+    fn wants(&self, id: &str) -> bool {
+        let Some(keep) = self.keep else { return true };
+        if self.runs.contains_key(id) || self.runs.len() < keep {
+            return true;
+        }
+        self.runs
+            .keys()
+            .next()
+            .is_some_and(|oldest| id > oldest.as_str())
+    }
+
+    fn trim(&mut self) {
+        if let Some(keep) = self.keep {
+            while self.runs.len() > keep {
+                self.runs.pop_first();
+            }
+        }
+    }
+
+    /// `None` when the line cannot be used, otherwise whether it was a valid `run_start`.
+    /// An unknown kind is fine, and ignored.
+    fn add(&mut self, line: &str) -> Option<bool> {
+        match self.add_fast(line) {
+            Some(result) => result,
+            None => self.add_slow(line),
+        }
+    }
+
+    /// Borrowing fast path. `None` means the line needs the `Value` fallback.
+    fn add_fast(&mut self, line: &str) -> Option<Option<bool>> {
+        let header: Header<'_> = serde_json::from_str(line).ok()?;
+        if header.v != u64::from(RECORD_VERSION) {
+            return Some(None);
+        }
+        // Fleet only writes ULIDs. Anything else is not used: ids become part of a path.
+        let Ok(ulid) = Ulid::from_string(header.run_id) else {
+            return Some(None);
+        };
+        let id = ulid.to_string();
+        match header.kind {
+            "run_start" => {
+                let start: StartRef<'_> = serde_json::from_str(line).ok()?;
+                if self.wants(&id) {
+                    self.run(id).start = Some(start.owned());
+                    self.trim();
+                }
+                return Some(Some(true));
+            }
+            "run_finish" => {
+                let finish: Finish = serde_json::from_str(line).ok()?;
+                if self.wants(&id) {
+                    self.run(id).finish = Some(finish);
+                    self.trim();
+                }
+            }
+            "host_event" => {
+                if header.event.is_some_and(|e| e != "finished") {
+                    return Some(Some(false));
+                }
+                let event: EventRef<'_> = serde_json::from_str(line).ok()?;
+                // Validate the line even when the run is too old to keep.
+                if !self.wants(&id) {
+                    return Some(Some(false));
+                }
+                let raw: Value = serde_json::from_str(line).ok()?;
+                self.run(id).hosts.push(event.host_record(raw));
+                self.trim();
+            }
+            // An unknown kind is allowed by the format; ignore it.
+            _ => {}
+        }
+        Some(Some(false))
+    }
+
+    /// Exact `Value`-based path for lines the borrowing parser cannot read.
+    fn add_slow(&mut self, line: &str) -> Option<bool> {
         let v: Value = serde_json::from_str(line).ok()?;
         if v.get("v")?.as_u64()? != u64::from(RECORD_VERSION) {
             return None;
         }
-        // Fleet only writes ULIDs. Anything else is not used: ids become part of a path.
         let id = Ulid::from_string(v.get("run_id")?.as_str()?)
             .ok()?
             .to_string();
         let kind = v.get("kind")?.as_str()?;
         if !matches!(kind, "run_start" | "host_event" | "run_finish") {
-            return Some(());
+            return Some(false);
         }
-        // Parsed before the run is looked up, so a bad line cannot make an empty run appear.
         match kind {
             "run_start" => {
                 let start = serde_json::from_value(v).ok()?;
-                self.run(id).start = Some(start);
+                if self.wants(&id) {
+                    self.run(id).start = Some(start);
+                    self.trim();
+                }
+                return Some(true);
             }
             "run_finish" => {
                 let finish = serde_json::from_value(v).ok()?;
-                self.run(id).finish = Some(finish);
+                if self.wants(&id) {
+                    self.run(id).finish = Some(finish);
+                    self.trim();
+                }
             }
             _ if v.get("event").is_some_and(|e| e != "finished") => {}
             _ => {
                 let host = host_record(v)?;
                 self.run(id).hosts.push(host);
+                self.trim();
             }
         }
-        Some(())
+        Some(false)
     }
 
     fn run(&mut self, id: String) -> &mut Run {
@@ -323,18 +588,19 @@ impl History {
         Ok(files)
     }
 
-    /// The newest `limit` runs, reading no more day files than that takes.
+    /// The newest `limit` runs, reading no further back than that takes.
     pub fn recent(&self, limit: usize) -> Result<Loaded> {
-        let mut loaded = Loaded::default();
+        let mut loaded = Loaded {
+            keep: Some(limit),
+            ..Loaded::default()
+        };
         for (date, path) in self.day_files()? {
             if loaded.settled(limit, date) {
                 break;
             }
-            loaded.read(&path, None)?;
+            loaded.read_recent_tail(&path, limit)?;
         }
-        while loaded.runs.len() > limit {
-            loaded.runs.pop_first();
-        }
+        loaded.trim();
         Ok(loaded)
     }
 
@@ -646,6 +912,28 @@ mod tests {
         let (r, _) = d.history().find("latest").unwrap();
         assert_eq!(r.started_ms(), T0);
         assert_eq!(r.counts().ok, 2);
+    }
+
+    #[test]
+    fn reverse_line_reader_handles_chunks_and_a_missing_final_newline() {
+        let d = Dir::new();
+        let path = d.tmp.path().join("chunked.txt");
+        let lines: Vec<String> = (0..300)
+            .map(|i| format!("line-{i:04}-{}", "x".repeat((i % 7) * 997)))
+            .collect();
+        for trailing_newline in ["", "\n"] {
+            let file = format!("{}{trailing_newline}", lines.join("\n"));
+            assert!(file.len() > 512 * 1024, "must cross several read chunks");
+            fs::write(&path, file).unwrap();
+            let mut got = Vec::new();
+            for_each_line_reverse(&path, |line| {
+                got.push(String::from_utf8_lossy(line).into_owned());
+                false
+            })
+            .unwrap();
+            let want: Vec<String> = lines.iter().rev().cloned().collect();
+            assert_eq!(got, want);
+        }
     }
 
     #[test]
