@@ -21,7 +21,7 @@ jobs:
     outputs:
       unit: ${{ steps.unit.outcome }}
       e2e: ${{ steps.e2e.outcome }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.1
@@ -53,7 +53,7 @@ jobs:
         run: scripts/e2e
 
   lua:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +66,7 @@ jobs:
   factory-proof:
     if: always()
     needs: [check, lua]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions: {}
     steps:
