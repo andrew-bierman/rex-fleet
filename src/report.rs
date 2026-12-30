@@ -2,6 +2,7 @@
 //! All text from outside (labels, errors, output) is sanitised before it gets here
 //! or inside here; nothing raw reaches the terminal.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::Path;
@@ -82,25 +83,36 @@ fn is_clean_line(s: &str) -> bool {
     s.chars().all(is_clean_line_char)
 }
 
+/// Borrow `s` directly when it is already a clean single line, skipping `clean_line` allocation.
+pub(crate) fn clean_line_cow(s: &str) -> Cow<'_, str> {
+    if is_clean_line(s) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(clean_line(s))
+    }
+}
+
 /// The command as one line that bash reads back as exactly `argv`. An argument with control
 /// or invisible characters is written as `$'...'`, so nothing that will run is hidden.
 pub fn shell_line(argv: &[String]) -> String {
-    argv.iter()
-        .map(|arg| {
-            if is_clean_line(arg)
-                && let Ok(quoted) = shlex::try_quote(arg)
-            {
-                quoted.into_owned()
-            } else {
-                ansi_c_quote(arg)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let cap: usize = argv.iter().map(|a| a.len() + 3).sum();
+    let mut out = String::with_capacity(cap);
+    for (i, arg) in argv.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if is_clean_line(arg)
+            && let Ok(quoted) = shlex::try_quote(arg)
+        {
+            out.push_str(&quoted);
+        } else {
+            ansi_c_quote_into(&mut out, arg);
+        }
+    }
+    out
 }
 
-fn ansi_c_quote(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len() + 3);
+fn ansi_c_quote_into(out: &mut String, arg: &str) {
     out.push_str("$'");
     for c in arg.chars() {
         match c {
@@ -121,7 +133,6 @@ fn ansi_c_quote(arg: &str) -> String {
         }
     }
     out.push('\'');
-    out
 }
 
 /// Return the tail slice covering at most the last `max_lines` lines of `text`, along with
@@ -150,27 +161,42 @@ pub fn tail_slice(text: &str, max_lines: usize) -> (&str, usize) {
     (text, 0)
 }
 
-fn host_lines(hosts: &[Planned]) -> String {
-    let mut out = String::new();
+fn write_host_lines(out: &mut String, hosts: &[Planned]) {
     for h in hosts {
-        let (what, why) = match &h.disposition {
-            Disposition::Run => ("will run", String::new()),
-            Disposition::Unreachable { detail, .. } => (
-                "unreachable",
-                format!("  ({})", truncate_chars(&clean_line(detail), 100)),
-            ),
-            Disposition::Skipped { detail, .. } => (
-                "skipped",
-                format!("  ({})", truncate_chars(&clean_line(detail), 100)),
-            ),
-        };
-        let _ = writeln!(out, "  {:<24} {what}{why}", clean_line(&h.label));
+        let label = clean_line_cow(&h.label);
+        match &h.disposition {
+            Disposition::Run => {
+                let _ = writeln!(out, "  {label:<24} will run");
+            }
+            Disposition::Unreachable { detail, .. } => {
+                let detail = clean_line_cow(detail);
+                if detail.len() <= 100 {
+                    let _ = writeln!(out, "  {label:<24} unreachable  ({detail})");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {label:<24} unreachable  ({})",
+                        truncate_chars(&detail, 100)
+                    );
+                }
+            }
+            Disposition::Skipped { detail, .. } => {
+                let detail = clean_line_cow(detail);
+                if detail.len() <= 100 {
+                    let _ = writeln!(out, "  {label:<24} skipped  ({detail})");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {label:<24} skipped  ({})",
+                        truncate_chars(&detail, 100)
+                    );
+                }
+            }
+        }
     }
-    out
 }
 
-pub fn render_plan(p: &PlanView) -> String {
-    let mut out = String::new();
+fn write_plan(out: &mut String, p: &PlanView) {
     let _ = writeln!(out, "command: {}", shell_line(p.argv));
     if p.wrapped {
         let _ = writeln!(
@@ -183,7 +209,7 @@ pub fn render_plan(p: &PlanView) -> String {
         "rex:     {}",
         p.rex_version
             .as_deref()
-            .map_or("version unknown".into(), clean_line)
+            .map_or(Cow::Borrowed("version unknown"), clean_line_cow)
     );
     let _ = writeln!(
         out,
@@ -206,22 +232,27 @@ pub fn render_plan(p: &PlanView) -> String {
         .filter(|h| matches!(h.disposition, Disposition::Run))
         .count();
     let _ = writeln!(out, "hosts ({} selected, {run} will run):", p.hosts.len());
-    out.push_str(&host_lines(p.hosts));
+    write_host_lines(out, p.hosts);
+}
+
+pub fn render_plan(p: &PlanView) -> String {
+    let mut out = String::with_capacity(256 + p.hosts.len() * 48);
+    write_plan(&mut out, p);
     out
 }
 
 pub fn render_dry_run(p: &PlanView) -> String {
-    format!(
-        "DRY RUN: nothing was executed and nothing was written.\n{}",
-        render_plan(p)
-    )
+    let mut out = String::with_capacity(320 + p.hosts.len() * 48);
+    out.push_str("DRY RUN: nothing was executed and nothing was written.\n");
+    write_plan(&mut out, p);
+    out
 }
 
-fn state_cell(r: &HostResult) -> String {
+fn state_cell(r: &HostResult) -> Cow<'static, str> {
     match r.error_kind {
-        Some(ErrorKind::Cap) => "failed (cap)".into(),
-        Some(ErrorKind::Interrupted) => format!("{} (interrupted)", r.state.as_str()),
-        _ => r.state.as_str().into(),
+        Some(ErrorKind::Cap) => Cow::Borrowed("failed (cap)"),
+        Some(ErrorKind::Interrupted) => Cow::Owned(format!("{} (interrupted)", r.state.as_str())),
+        _ => Cow::Borrowed(r.state.as_str()),
     }
 }
 
@@ -243,46 +274,70 @@ pub fn seconds(ms: u64) -> String {
     format!("{:.1}s", ms as f64 / 1000.0)
 }
 
-/// One row per host.
-pub fn results_table(results: &[HostResult]) -> Table {
+/// One row per host, accepting any iterator of borrowed results so callers need not clone.
+pub fn results_table_iter<'a>(results: impl IntoIterator<Item = &'a HostResult>) -> Table {
     let mut table = table(["HOST", "STATE", "EXIT", "TIME", "OUTPUT", "NOTE"]);
     for r in results {
-        let output = if r.output_bytes == 0 {
-            "-".to_string()
+        let output: Cow<'static, str> = if r.output_bytes == 0 {
+            Cow::Borrowed("-")
+        } else if r.truncated {
+            Cow::Owned(format!("{} (tail)", ByteSize(r.output_bytes)))
         } else {
-            format!(
-                "{}{}",
-                ByteSize(r.output_bytes),
-                if r.truncated { " (tail)" } else { "" }
-            )
+            Cow::Owned(ByteSize(r.output_bytes).to_string())
         };
-        let mut note = r.error.clone().unwrap_or_default();
-        if let Some(k) = &r.kill_error {
-            if !note.is_empty() {
-                note.push(' ');
-            }
-            let _ = write!(note, "[kill failed: {k}]");
-        }
-        if r.scrollback_possibly_dropped {
-            if !note.is_empty() {
-                note.push(' ');
-            }
-            note.push_str("[scrollback may have dropped early lines]");
-        }
-        table.add_row(vec![
-            Cell::new(clean_line(&r.host)),
-            Cell::new(state_cell(r)),
-            Cell::new(r.exit_code.map_or("-".into(), |c| c.to_string())),
-            Cell::new(if r.duration_ms == 0 {
-                "-".into()
+        let note_cell: Cow<'_, str> =
+            if r.error.is_none() && r.kill_error.is_none() && !r.scrollback_possibly_dropped {
+                Cow::Borrowed("")
             } else {
-                seconds(r.duration_ms)
-            }),
+                let mut note = r.error.clone().unwrap_or_default();
+                if let Some(k) = &r.kill_error {
+                    if !note.is_empty() {
+                        note.push(' ');
+                    }
+                    let _ = write!(note, "[kill failed: {k}]");
+                }
+                if r.scrollback_possibly_dropped {
+                    if !note.is_empty() {
+                        note.push(' ');
+                    }
+                    note.push_str("[scrollback may have dropped early lines]");
+                }
+                let trimmed = note.trim();
+                let cleaned = clean_line_cow(trimmed);
+                if cleaned.len() <= 90 {
+                    if matches!(cleaned, Cow::Borrowed(_)) && trimmed.len() == note.len() {
+                        Cow::Owned(note)
+                    } else {
+                        Cow::Owned(cleaned.into_owned())
+                    }
+                } else {
+                    Cow::Owned(truncate_chars(&cleaned, 90))
+                }
+            };
+        let exit: Cow<'static, str> = match r.exit_code {
+            None => Cow::Borrowed("-"),
+            Some(c) => Cow::Owned(c.to_string()),
+        };
+        let time: Cow<'static, str> = if r.duration_ms == 0 {
+            Cow::Borrowed("-")
+        } else {
+            Cow::Owned(seconds(r.duration_ms))
+        };
+        table.add_row(vec![
+            Cell::new(clean_line_cow(&r.host)),
+            Cell::new(state_cell(r)),
+            Cell::new(exit),
+            Cell::new(time),
             Cell::new(output),
-            Cell::new(truncate_chars(&clean_line(note.trim()), 90)),
+            Cell::new(note_cell),
         ]);
     }
     table
+}
+
+/// One row per host.
+pub fn results_table(results: &[HostResult]) -> Table {
+    results_table_iter(results)
 }
 
 pub fn counts_line(counts: &Counts) -> String {
@@ -293,24 +348,26 @@ pub fn counts_line(counts: &Counts) -> String {
 }
 
 pub fn output_heading(r: &HostResult) -> String {
-    format!("--- {} ({}) ---", clean_line(&r.host), state_cell(r))
+    format!("--- {} ({}) ---", clean_line_cow(&r.host), state_cell(r))
 }
 
-/// Sessions the run did not kill, under `kept_heading`, then what it could not account for.
-pub fn session_notes(results: &[HostResult], kept_heading: &str) -> String {
-    let mut out = String::new();
-    let kept: Vec<_> = results
-        .iter()
-        .filter(|r| r.session.is_some() && !r.killed)
-        .collect();
-    if !kept.is_empty() {
-        let _ = writeln!(out, "{kept_heading}");
-        for r in kept {
+/// Append sessions the run did not kill, under `kept_heading`, then what it could not account for.
+pub fn write_session_notes_iter<'a, I>(out: &mut String, results: I, kept_heading: &str)
+where
+    I: IntoIterator<Item = &'a HostResult> + Clone,
+{
+    let mut printed_kept_heading = false;
+    for r in results.clone() {
+        if r.session.is_some() && !r.killed {
+            if !printed_kept_heading {
+                let _ = writeln!(out, "{kept_heading}");
+                printed_kept_heading = true;
+            }
             let _ = writeln!(
                 out,
                 "  {}  {}",
-                clean_line(&r.host),
-                clean_line(r.session.as_deref().unwrap_or(""))
+                clean_line_cow(&r.host),
+                clean_line_cow(r.session.as_deref().unwrap_or(""))
             );
         }
     }
@@ -319,14 +376,25 @@ pub fn session_notes(results: &[HostResult], kept_heading: &str) -> String {
             let _ = writeln!(
                 out,
                 "note: {} had a session fleet was never told about (the `rex new` did not return cleanly); found by label and killed: {}",
-                clean_line(&r.host),
-                clean_line(&r.orphans_killed.join(", "))
+                clean_line_cow(&r.host),
+                clean_line_cow(&r.orphans_killed.join(", "))
             );
         }
         if let Some(w) = &r.orphan_warning {
-            let _ = writeln!(out, "WARNING: {}: {}", clean_line(&r.host), clean_line(w));
+            let _ = writeln!(
+                out,
+                "WARNING: {}: {}",
+                clean_line_cow(&r.host),
+                clean_line_cow(w)
+            );
         }
     }
+}
+
+/// Sessions the run did not kill, under `kept_heading`, then what it could not account for.
+pub fn session_notes(results: &[HostResult], kept_heading: &str) -> String {
+    let mut out = String::new();
+    write_session_notes_iter(&mut out, results, kept_heading);
     out
 }
 
@@ -341,12 +409,13 @@ pub fn render_summary(
     let _ = writeln!(
         out,
         "run {run_id}; records and output in {}",
-        clean_line(&state_dir.display().to_string())
+        clean_line_cow(&state_dir.display().to_string())
     );
-    out.push_str(&session_notes(
+    write_session_notes_iter(
+        &mut out,
         results,
         "sessions left running or kept (kill them with `rex -S HOST kill SESSION`):",
-    ));
+    );
     if tail_lines > 0 {
         for r in results.iter().filter(|r| r.preview.is_some()) {
             let raw = r.preview.as_deref().unwrap_or("");
@@ -354,16 +423,17 @@ pub fn render_summary(
             let text = clean_text(slice);
             let _ = writeln!(out, "\n{}", output_heading(r));
             if from > 0 {
-                let _ = writeln!(
-                    out,
-                    "... {from} earlier lines {}",
-                    r.output_ref
-                        .as_deref()
-                        .map_or("were not saved".into(), |f| format!("in {}", clean_line(f)))
-                );
+                let _ = match r.output_ref.as_deref() {
+                    Some(f) => writeln!(out, "... {from} earlier lines in {}", clean_line_cow(f)),
+                    None => writeln!(out, "... {from} earlier lines were not saved"),
+                };
             }
             for l in text.lines() {
-                let _ = writeln!(out, "{}", truncate_chars(l, 300));
+                if l.len() <= 300 {
+                    let _ = writeln!(out, "{l}");
+                } else {
+                    let _ = writeln!(out, "{}", truncate_chars(l, 300));
+                }
             }
         }
     }
@@ -494,5 +564,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shell_line_quotes_clean_and_hostile_arguments_in_one_buffer() {
+        assert_eq!(shell_line(&s(&["uptime"])), "uptime");
+        assert_eq!(
+            shell_line(&s(&["bash", "-c", "echo a; false"])),
+            "bash -c 'echo a; false'"
+        );
+        assert_eq!(
+            shell_line(&s(&["printf", "a\nb\t'\\x\x1b"])),
+            "printf $'a\\nb\\t\\'\\\\x\\x1b'"
+        );
+    }
+
+    #[test]
+    fn iter_table_and_session_notes_match_slice_helpers() {
+        let mut a = HostResult::new("alpha", State::Ok);
+        a.exit_code = Some(0);
+        a.duration_ms = 1200;
+        a.session = Some("session:1".into());
+        a.killed = false;
+        let mut b = HostResult::new("bravo", State::Failed);
+        b.set_error(ErrorKind::Cap, "limit reached");
+        b.orphans_killed = vec!["session:9".into()];
+        let results = vec![a, b];
+        assert_eq!(
+            results_table(&results).to_string(),
+            results_table_iter(results.iter()).to_string()
+        );
+        let mut notes = String::new();
+        write_session_notes_iter(&mut notes, results.iter(), "kept:");
+        assert_eq!(notes, session_notes(&results, "kept:"));
+        assert!(notes.contains("kept:\n  alpha  session:1\n"));
+        assert!(notes.contains("found by label and killed: session:9"));
     }
 }

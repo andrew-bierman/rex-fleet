@@ -58,9 +58,6 @@ static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)bearer\s+(\S{8,})").expect("static regex"));
-// `Authorization: Bearer VALUE`: the scheme is not the secret, VALUE is.
-static AUTH_SCHEME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)^["']?(?:bearer|basic|token)\s+"#).expect("static regex"));
 static KNOWN_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|npm_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,}|tskey-[a-z]+-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35})|-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\n)*[A-Za-z0-9+/]{16}")
         .expect("static regex")
@@ -68,11 +65,6 @@ static KNOWN_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 // A password that starts with `$` is a shell expansion, not a literal.
 static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]*:([^/\s@]*)@").expect("static regex")
-});
-// Long arguments that are names: a UUID, or plain words and numbers joined by dashes.
-static LONG_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|(?:[a-z]+|[0-9]{1,8})(?:[-_](?:[a-z]+|[0-9]{1,8})){2,})$")
-        .expect("static regex")
 });
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -204,17 +196,70 @@ fn has_url_password(arg: &str) -> bool {
             .is_some_and(|caps| !caps[1].is_empty() && !is_shell_expansion(&caps[1]))
 }
 
-fn after_scheme(value: &str) -> &str {
-    let rest = value
-        .strip_prefix('"')
-        .or_else(|| value.strip_prefix('\''))
-        .unwrap_or(value);
-    if rest.len() < 6 || !matches!(rest.as_bytes()[0], b'b' | b'B' | b't' | b'T') {
-        return value;
+/// Single-pass case-insensitive pre-filter covering every keyword stem matched by
+/// `SECRET_ASSIGN` and `SECRET_FLAG` (`key`, `pass`, `auth`, `cred`, `token`, `secret`).
+fn has_secret_keyword(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let tail = &bytes[i..];
+        match b | 0x20 {
+            b'k' if tail.len() >= 3 && tail[..3].eq_ignore_ascii_case(b"key") => return true,
+            b'p' if tail.len() >= 4 && tail[..4].eq_ignore_ascii_case(b"pass") => return true,
+            b'a' if tail.len() >= 4 && tail[..4].eq_ignore_ascii_case(b"auth") => return true,
+            b'c' if tail.len() >= 4 && tail[..4].eq_ignore_ascii_case(b"cred") => return true,
+            b't' if tail.len() >= 5 && tail[..5].eq_ignore_ascii_case(b"token") => return true,
+            b's' if tail.len() >= 6 && tail[..6].eq_ignore_ascii_case(b"secret") => return true,
+            _ => {}
+        }
     }
-    AUTH_SCHEME
-        .find(value)
-        .map_or(value, |scheme| &value[scheme.end()..])
+    false
+}
+
+/// Single-pass prefix pre-filter covering every branch of `KNOWN_TOKEN`.
+fn has_known_token_prefix(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let tail = &bytes[i..];
+        let matched = match b {
+            b'g' => {
+                tail.starts_with(b"gh")
+                    || tail.starts_with(b"github_pat_")
+                    || tail.starts_with(b"glpat-")
+            }
+            b'x' => tail.starts_with(b"xox"),
+            b's' => tail.starts_with(b"sk-"),
+            b'A' => tail.starts_with(b"AKIA") || tail.starts_with(b"AIza"),
+            b'e' => tail.starts_with(b"eyJ"),
+            b'n' => tail.starts_with(b"npm_"),
+            b't' => tail.starts_with(b"tskey-"),
+            b'-' => tail.starts_with(b"-----BEGIN "),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Authorization: Bearer VALUE`: the scheme is not the secret, VALUE is.
+fn after_scheme(value: &str) -> &str {
+    let rest = value.strip_prefix(['"', '\'']).unwrap_or(value);
+    let after_word = if starts_with_ignore_ascii_case(rest, "bearer") {
+        &rest[6..]
+    } else if starts_with_ignore_ascii_case(rest, "basic")
+        || starts_with_ignore_ascii_case(rest, "token")
+    {
+        &rest[5..]
+    } else {
+        return value;
+    };
+    let trimmed = after_word.trim_start_matches(char::is_whitespace);
+    if trimmed.len() == after_word.len() {
+        value
+    } else {
+        trimmed
+    }
 }
 
 fn has_bearer_token(arg: &str) -> bool {
@@ -226,19 +271,7 @@ fn has_bearer_token(arg: &str) -> bool {
 }
 
 fn has_known_token(arg: &str) -> bool {
-    arg.len() >= 15
-        && (arg.contains("gh")
-            || arg.contains("github_pat_")
-            || arg.contains("xox")
-            || arg.contains("sk-")
-            || arg.contains("AKIA")
-            || arg.contains("eyJ")
-            || arg.contains("npm_")
-            || arg.contains("glpat-")
-            || arg.contains("tskey-")
-            || arg.contains("AIza")
-            || arg.contains("-----BEGIN "))
-        && KNOWN_TOKEN.is_match(arg)
+    arg.len() >= 15 && has_known_token_prefix(arg) && KNOWN_TOKEN.is_match(arg)
 }
 
 /// A secret-looking flag whose value, if it has one, is carried here and not read on the host.
@@ -258,16 +291,48 @@ fn is_secret_flag_assignment(word: &str) -> bool {
     })
 }
 
-// curl's `-u` in a cluster of switches that take no value (`-su`, `-sSLu`), alone or with the
-// `user:password` attached. A letter that takes a value would make the rest that value.
-static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:-[#046BfgIikLMNnpqRSsv]*[uU]|--(?:proxy-)?user=)(.*)$").expect("static regex")
-});
+/// Curl's `-u`/`-U` in a cluster of switches that take no value (`-su`, `-sSLu`), alone or
+/// with `user:password` attached, or `--[proxy-]user=...`. A letter that takes a value would
+/// make the rest that value.
+fn curl_user_value(arg: &str) -> Option<&str> {
+    if let Some(tail) = arg.strip_prefix("--user=") {
+        return (!tail.contains('\n')).then_some(tail);
+    }
+    if let Some(tail) = arg.strip_prefix("--proxy-user=") {
+        return (!tail.contains('\n')).then_some(tail);
+    }
+    let rest = arg.strip_prefix('-')?;
+    for (i, &b) in rest.as_bytes().iter().enumerate() {
+        match b {
+            b'#' | b'0' | b'4' | b'6' | b'B' | b'f' | b'g' | b'I' | b'i' | b'k' | b'L' | b'M'
+            | b'N' | b'n' | b'p' | b'q' | b'R' | b'S' | b's' | b'v' => {}
+            b'u' | b'U' => {
+                let tail = &rest[i + 1..];
+                return (!tail.contains('\n')).then_some(tail);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
 
 /// Whether `words[i]` is a password by its place in a well-known command: `curl -u user:PW`,
 /// `sshpass -p PW`, `mysql -pPW`, `docker login -p PW`, `aws configure set aws_secret_access_key PW`.
 fn is_password_operand(words: &[String], i: usize) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let prev = &words[i - 1];
     let word = &words[i];
+    let literal = |v: &str| !v.is_empty() && !is_shell_expansion(v);
+    if matches!(prev.as_str(), "aws_secret_access_key" | "aws_session_token") {
+        return literal(word);
+    }
+    // Every remaining branch needs either `prev` or `word` to be a flag; bail out in O(1)
+    // before scanning backward to avoid O(W^2) cost on long scripts.
+    if !prev.starts_with('-') && !word.starts_with('-') {
+        return false;
+    }
     // Only the command this word belongs to, not one before it in the same script.
     let start = words[..i]
         .iter()
@@ -282,70 +347,65 @@ fn is_password_operand(words: &[String], i: usize) -> bool {
             .iter()
             .any(|w| names.contains(&w.rsplit('/').next().unwrap_or(w)))
     };
-    let literal = |v: &str| !v.is_empty() && !is_shell_expansion(v);
     let has_password = |value: &str| value.split_once(':').is_some_and(|(_, pw)| literal(pw));
-    let user_password = runs(&["curl"])
+    let user_password = word.contains(':')
+        && runs(&["curl"])
         && ((prev == "--user"
             || prev == "--proxy-user"
-            || (prev.starts_with('-')
-                && CURL_USER.captures(prev).is_some_and(|c| c[1].is_empty())))
+            || curl_user_value(prev).is_some_and(str::is_empty))
             && has_password(word)
-            || (word.starts_with('-')
-                && word.contains(':')
-                && CURL_USER
-                    .captures(word)
-                    .is_some_and(|c| has_password(&c[1]))));
+            || curl_user_value(word).is_some_and(has_password));
+    let dash_p_prev = prev == "-p" && literal(word);
+    let dash_p_word = word.strip_prefix("-p").is_some_and(literal);
     // `docker login -p PW`; `docker run -p 8080:80` publishes a port.
-    let login = runs(&["docker", "podman", "nerdctl", "buildah"])
-        && before.iter().any(|w| w == "login")
-        && ((prev == "-p" && literal(word)) || word.strip_prefix("-p").is_some_and(literal));
-    let attached = word.strip_prefix("-p").is_some_and(literal)
+    let login = (dash_p_prev || dash_p_word)
+        && runs(&["docker", "podman", "nerdctl", "buildah"])
+        && before.iter().any(|w| w == "login");
+    let attached = dash_p_word
         && (runs(&["mysql", "mysqldump", "mysqladmin", "mariadb"])
             || prev.rsplit('/').next() == Some("sshpass"));
-    let separate = prev == "-p"
+    let separate = dash_p_prev
         && before.len() > 1
-        && before[before.len() - 2].rsplit('/').next() == Some("sshpass")
-        && literal(word);
-    let aws =
-        matches!(prev.as_str(), "aws_secret_access_key" | "aws_session_token") && literal(word);
-    user_password || login || attached || separate || aws
+        && before[before.len() - 2].rsplit('/').next() == Some("sshpass");
+    user_password || login || attached || separate
 }
 
 fn has_secret_assignment(arg: &str) -> bool {
     if !arg.as_bytes().iter().any(|&b| b == b'=' || b == b':') {
         return false;
     }
-    let mut at = 0;
-    while let Some(caps) = SECRET_ASSIGN.captures_at(arg, at) {
-        let (keyword, value) = (caps.get(1).expect("group 1"), caps.get(4).expect("group 4"));
-        let value_text = &arg[value.start()..];
-        // `ghcr.io/org/auth:1.2` and `http://auth:8080` are a tag and a port, and `auth: down`
-        // is a sentence. A header or a JSON key has something else around its name.
-        let before_name = arg[..keyword.start()]
-            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        let plain_auth = keyword.as_str().eq_ignore_ascii_case("auth")
-            && caps[2].is_empty()
-            && before_name.len() == keyword.start();
-        let not_a_name = (&caps[3] == ":" && before_name.ends_with('/'))
-            || (plain_auth && caps[3].starts_with(": "));
-        // Only `auth` is common inside ordinary words (`oauth=`, `PubkeyAuth`), so only it
-        // must start a word; `PGPASSWORD=` and `dbtoken=` name a secret wherever they sit.
-        let starts_word = !keyword.as_str().eq_ignore_ascii_case("auth")
-            || arg[..keyword.start()]
-                .chars()
-                .next_back()
-                .is_none_or(|before| !before.is_alphabetic());
-        if starts_word
-            && names_a_secret(keyword.as_str(), &caps[2])
-            && !not_a_name
-            && !is_harmless_value(keyword.as_str(), after_scheme(value_text))
-        {
-            return true;
+    if has_secret_keyword(arg) {
+        let mut at = 0;
+        while let Some(caps) = SECRET_ASSIGN.captures_at(arg, at) {
+            let (keyword, value) = (caps.get(1).expect("group 1"), caps.get(4).expect("group 4"));
+            let value_text = &arg[value.start()..];
+            // `ghcr.io/org/auth:1.2` and `http://auth:8080` are a tag and a port, and `auth: down`
+            // is a sentence. A header or a JSON key has something else around its name.
+            let before_name = arg[..keyword.start()]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+            let plain_auth = keyword.as_str().eq_ignore_ascii_case("auth")
+                && caps[2].is_empty()
+                && before_name.len() == keyword.start();
+            let not_a_name = (&caps[3] == ":" && before_name.ends_with('/'))
+                || (plain_auth && caps[3].starts_with(": "));
+            // Only `auth` is common inside ordinary words (`oauth=`, `PubkeyAuth`), so only it
+            // must start a word; `PGPASSWORD=` and `dbtoken=` name a secret wherever they sit.
+            let starts_word = !keyword.as_str().eq_ignore_ascii_case("auth")
+                || arg[..keyword.start()]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|before| !before.is_alphabetic());
+            if starts_word
+                && names_a_secret(keyword.as_str(), &caps[2])
+                && !not_a_name
+                && !is_harmless_value(keyword.as_str(), after_scheme(value_text))
+            {
+                return true;
+            }
+            at = keyword.start() + 1;
         }
-        at = keyword.start() + 1;
     }
-    arg.contains('=')
-        && arg.contains('_')
+    (arg.contains("_PASS=") || arg.contains("_PWD="))
         && SHORT_ASSIGN.captures_iter(arg).any(|caps| {
             let value = caps.get(1).expect("group 1");
             !is_harmless_value("", &arg[value.start()..])
@@ -357,9 +417,44 @@ fn is_secret_flag(arg: &str) -> bool {
     arg.starts_with('-')
         && arg.len() >= 5
         && arg != "-pass"
+        && has_secret_keyword(arg)
         && SECRET_FLAG
             .captures(arg)
             .is_some_and(|caps| caps.get(1).is_none())
+}
+
+fn is_uuid(bytes: &[u8]) -> bool {
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+/// Long arguments that are names: a UUID, or plain lowercase words and short numbers joined by
+/// dashes or underscores.
+fn is_long_name(arg: &str) -> bool {
+    if is_uuid(arg.as_bytes()) {
+        return true;
+    }
+    let mut parts = 0usize;
+    for part in arg.split(['-', '_']) {
+        let bytes = part.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        let all_lower = bytes.iter().all(u8::is_ascii_lowercase);
+        let short_digits = bytes.len() <= 8 && bytes.iter().all(u8::is_ascii_digit);
+        if !all_lower && !short_digits {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 3
 }
 
 fn is_long_blob(arg: &str) -> bool {
@@ -383,7 +478,7 @@ fn is_long_blob(arg: &str) -> bool {
             return false;
         }
     }
-    has_digit && has_alpha && !all_lower_hex && !LONG_NAME.is_match(arg)
+    has_digit && has_alpha && !all_lower_hex && !is_long_name(arg)
 }
 
 /// `script` with a `;` after each newline that ends a command. Splitting into words drops the
@@ -526,11 +621,11 @@ pub const REDACTED: &str = "<redacted>";
 pub fn redact(argv: &[String]) -> Vec<String> {
     let mut out = argv.to_vec();
     for (i, arg) in argv.iter().enumerate() {
-        if classify_secret_arg(argv, i).is_some() {
+        if let Some(reason) = classify_secret_arg(argv, i) {
             out[i] = REDACTED.into();
             // Only the value after a secret-looking flag is redacted, not the next flag or
             // a redirect that reads the value from a file on the host.
-            if is_secret_flag(arg)
+            if (matches!(reason, SecretReason::Flag) || is_secret_flag(arg))
                 && let Some(next) = out.get_mut(i + 1)
                 && !next.starts_with(['-', '<', '>', '|', '&', ';'])
             {
@@ -1027,5 +1122,55 @@ mod tests {
             assert!(!secret_hits(&bad).is_empty(), "{bad:?}");
         }
         assert!(secret_hits(&v(&["curl", "-H", "bearer 1234567"])).is_empty());
+    }
+
+    #[test]
+    fn byte_parsers_match_exact_scheme_curl_and_long_name_rules() {
+        // after_scheme
+        assert_eq!(after_scheme("Bearer abc123"), "abc123");
+        assert_eq!(after_scheme("\"BASIC\t xyz\""), "xyz\"");
+        assert_eq!(after_scheme("'Token \u{a0}secret'"), "secret'");
+        assert_eq!(after_scheme("Bearer"), "Bearer");
+        assert_eq!(after_scheme("Bearer123"), "Bearer123");
+        assert_eq!(after_scheme("Digest abc"), "Digest abc");
+
+        // curl_user_value
+        assert_eq!(curl_user_value("-u"), Some(""));
+        assert_eq!(curl_user_value("-U"), Some(""));
+        assert_eq!(curl_user_value("-fsSLu"), Some(""));
+        assert_eq!(curl_user_value("-suadmin:pw"), Some("admin:pw"));
+        assert_eq!(curl_user_value("--user=admin:pw"), Some("admin:pw"));
+        assert_eq!(curl_user_value("--proxy-user=admin:pw"), Some("admin:pw"));
+        assert_eq!(curl_user_value("-Auser:agent"), None);
+        assert_eq!(curl_user_value("-uadmin:pw\nextra"), None);
+        assert_eq!(curl_user_value("--user=admin:pw\nextra"), None);
+        assert_eq!(curl_user_value("--verbose"), None);
+
+        // is_long_name
+        assert!(is_long_name("123e4567-e89b-12d3-a456-426614174000"));
+        assert!(is_long_name("123E4567-E89B-12D3-A456-426614174000"));
+        assert!(is_long_name("my-app-production-web-service-01"));
+        assert!(is_long_name("alpha_12345678_beta"));
+        assert!(!is_long_name("alpha-beta"));
+        assert!(!is_long_name("alpha-123456789-beta"));
+        assert!(!is_long_name("alpha--beta-gamma"));
+        assert!(!is_long_name("alpha-Beta-gamma"));
+        assert!(!is_long_name("alpha-b1-gamma"));
+
+        // has_secret_keyword & has_known_token_prefix
+        assert!(has_secret_keyword("API_KEY=1"));
+        assert!(has_secret_keyword("--credentials"));
+        assert!(!has_secret_keyword("--verbose"));
+        assert!(!has_secret_keyword("https://example.com:8443/path"));
+        assert!(has_known_token_prefix("-----BEGIN PRIVATE KEY-----"));
+        assert!(has_known_token_prefix("github_pat_12345"));
+        assert!(!has_known_token_prefix("plain-hostname-value"));
+
+        // Large non-secret script stays fast and clean.
+        let mut big = vec!["echo".to_string()];
+        big.extend((0..500).map(|i| format!("word{i}")));
+        assert!(secret_hits(&big).is_empty());
+        let big_script = big.join(" ");
+        assert!(secret_hits(&v(&["bash", "-c", &big_script])).is_empty());
     }
 }
