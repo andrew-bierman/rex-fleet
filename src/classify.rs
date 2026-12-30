@@ -83,6 +83,9 @@ pub fn abnormal_exit(stdout: &str) -> Option<String> {
 
 fn exit_payload(stdout: &str) -> Option<(i32, serde_json::Value)> {
     let trimmed = stdout.trim();
+    if !trimmed.contains('{') {
+        return None;
+    }
     let parse = |s: &str| {
         let v: serde_json::Value = serde_json::from_str(s).ok()?;
         let code = i32::try_from(v.get("exit_code")?.as_i64()?).ok()?;

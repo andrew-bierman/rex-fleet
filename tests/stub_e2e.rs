@@ -522,7 +522,7 @@ fn an_interrupt_during_the_run_kills_every_session_it_created() {
     let b = Bench::new("interrupt", &["web-1", "web-2"]);
     b.hook(
         "wait",
-        "touch \"$dir/waiting.$host\"\nsleep 300 &\necho $! > \"$dir/child.pid\"\nwait\n",
+        "sleep 300 &\necho $! > \"$dir/child.$host.pid.part\"\nmv \"$dir/child.$host.pid.part\" \"$dir/child.$host.pid\"\ntouch \"$dir/waiting.$host\"\nwait\n",
     );
     let child = b
         .command(&["run", "--yes", "--", "uptime"])
@@ -533,7 +533,16 @@ fn an_interrupt_during_the_run_kills_every_session_it_created() {
         assert!(Instant::now() < deadline, "the waits never started");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let pid = b.child_pid();
+    let pids: Vec<i32> = ["web-1", "web-2"]
+        .into_iter()
+        .map(|h| {
+            std::fs::read_to_string(b.dir.join(format!("child.{h}.pid")))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect();
     // SAFETY: signalling the fleet process this test started.
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     let (code, out, err) = wait_with_limit(child, Duration::from_secs(30));
@@ -547,10 +556,12 @@ fn an_interrupt_during_the_run_kills_every_session_it_created() {
     }
     let finish = b.records().pop().unwrap();
     assert_eq!(finish["interrupted"], true, "{finish}");
-    assert!(
-        gone_within(pid, Duration::from_secs(3)),
-        "a cancelled `rex wait` left its child {pid} running"
-    );
+    for pid in pids {
+        assert!(
+            gone_within(pid, Duration::from_secs(3)),
+            "a cancelled `rex wait` left its child {pid} running"
+        );
+    }
 }
 
 /// The arguments of the last `hosts check` call.

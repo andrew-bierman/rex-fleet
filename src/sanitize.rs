@@ -1,5 +1,7 @@
 //! Neutralising text before it reaches a terminal, a filename, or a `-S` value.
 
+use std::fmt::Write as _;
+
 /// A host label is used as a `-S` value and a filename, so it must be plain.
 /// Rex labels are at most 64 characters (Rex docs, `rex api describe hosts.list`, `label`).
 pub fn valid_label(label: &str) -> bool {
@@ -43,28 +45,39 @@ pub fn clean_line(s: &str) -> String {
 }
 
 pub fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    // Every UTF-8 character is at least one byte, so s.len() <= max never exceeds max chars.
+    if s.len() <= max {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
-    out.push_str("...");
-    out
+    let keep = max.saturating_sub(3);
+    let mut cut = 0;
+    for (i, (byte_idx, _)) in s.char_indices().enumerate() {
+        if i == keep {
+            cut = byte_idx;
+        }
+        if i == max {
+            let mut out = String::with_capacity(cut + 3);
+            out.push_str(&s[..cut]);
+            out.push_str("...");
+            return out;
+        }
+    }
+    s.to_string()
 }
 
-fn clean(s: &str, keep_layout: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => skip_escape(&mut chars),
-            '\n' | '\t' if keep_layout => out.push(c),
-            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            // Bidirectional controls can make a line read differently than it is; zero-width
-            // and tag characters hide text (so do the soft hyphen, invisible operators, blank
-            // Hangul and Khmer fillers and other format controls); U+2028/2029 break a line without a newline.
-            '\u{00ad}'
+#[inline]
+fn is_plain_ascii(b: u8, keep_layout: bool) -> bool {
+    (0x20..=0x7e).contains(&b) || (keep_layout && matches!(b, b'\n' | b'\t'))
+}
+
+#[inline]
+fn is_hidden_unicode(c: char) -> bool {
+    // Bidirectional controls can make a line read differently than it is; zero-width
+    // and tag characters hide text (so do the soft hyphen, invisible operators, blank
+    // Hangul and Khmer fillers and other format controls); U+2028/2029 break a line without a newline.
+    matches!(
+        c,
+        '\u{00ad}'
             | '\u{034f}'
             | '\u{061c}'
             | '\u{115f}'..='\u{1160}'
@@ -80,33 +93,76 @@ fn clean(s: &str, keep_layout: bool) -> String {
             | '\u{fff0}'..='\u{fffb}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}' => {
-                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+fn clean(s: &str, keep_layout: bool) -> String {
+    let bytes = s.as_bytes();
+    let Some(first_special) = bytes.iter().position(|&b| !is_plain_ascii(b, keep_layout)) else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first_special]);
+    let mut i = first_special;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_plain_ascii(b, keep_layout) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_plain_ascii(bytes[i], keep_layout) {
+                i += 1;
             }
-            c => out.push(c),
+            out.push_str(&s[start..i]);
+        } else if b == 0x1b {
+            i = skip_escape_bytes(bytes, i + 1);
+        } else if b < 0x80 {
+            let _ = write!(out, "\\x{b:02x}");
+            i += 1;
+        } else {
+            let c = s[i..].chars().next().expect("valid UTF-8 boundary");
+            i += c.len_utf8();
+            let code = c as u32;
+            if (0x80..=0x9f).contains(&code) {
+                let _ = write!(out, "\\x{code:02x}");
+            } else if is_hidden_unicode(c) {
+                let _ = write!(out, "\\u{{{code:04x}}}");
+            } else {
+                out.push(c);
+            }
         }
     }
     out
 }
 
-/// Consume the escape sequence that follows an ESC already taken from `chars`.
+/// Consume the escape sequence that follows an ESC byte at `pos - 1`.
 ///
+/// UTF-8 continuation and multi-byte lead bytes are all `>= 0x80`, so scanning ASCII
+/// parameter/terminator bytes lands on a valid UTF-8 character boundary every time.
 /// Every scan is bounded, so a truncated or hostile sequence cannot swallow the text after
 /// it: output that explains a failure must stay visible.
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    match chars.peek() {
+fn skip_escape_bytes(bytes: &[u8], mut i: usize) -> usize {
+    match bytes.get(i) {
         // CSI: parameter and intermediate bytes, then one final byte in 0x40..=0x7e.
-        Some('[') => {
-            chars.next();
-            while chars.next_if(|c| ('\x20'..='\x3f').contains(c)).is_some() {}
-            chars.next_if(|c| ('\x40'..='\x7e').contains(c));
+        Some(b'[') => {
+            i += 1;
+            while bytes.get(i).is_some_and(|b| (0x20..=0x3f).contains(b)) {
+                i += 1;
+            }
+            if bytes.get(i).is_some_and(|b| (0x40..=0x7e).contains(b)) {
+                i += 1;
+            }
         }
         // OSC, DCS, SOS, PM, APC: a string that ends at BEL or ST (ESC \), and never runs
         // past the end of its line. The ESC of ST is left for the caller, which strips it.
-        Some(']' | 'P' | 'X' | '^' | '_') => {
-            chars.next();
-            while let Some(c) = chars.next_if(|c| !matches!(c, '\n' | '\x1b')) {
-                if c == '\x07' {
+        Some(b']' | b'P' | b'X' | b'^' | b'_') => {
+            i += 1;
+            while let Some(&b) = bytes.get(i) {
+                if matches!(b, b'\n' | 0x1b) {
+                    break;
+                }
+                i += 1;
+                if b == 0x07 {
                     break;
                 }
             }
@@ -114,10 +170,15 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         // nF escape (intermediates 0x20..=0x2f, then a final byte) or a two-character
         // escape such as ESC c or ESC 7. A control character or newline is never the final.
         _ => {
-            while chars.next_if(|c| ('\x20'..='\x2f').contains(c)).is_some() {}
-            chars.next_if(|c| ('\x30'..='\x7e').contains(c));
+            while bytes.get(i).is_some_and(|b| (0x20..=0x2f).contains(b)) {
+                i += 1;
+            }
+            if bytes.get(i).is_some_and(|b| (0x30..=0x7e).contains(b)) {
+                i += 1;
+            }
         }
     }
+    i
 }
 
 #[cfg(test)]
@@ -259,6 +320,21 @@ mod tests {
         assert_eq!(truncate_chars("abcdef", 6), "abcdef");
         assert_eq!(truncate_chars("abcdefg", 6), "abc...");
         assert_eq!(truncate_chars("ééééééé", 5), "éé...");
+        assert_eq!(truncate_chars("ééé", 3), "ééé");
+        assert_eq!(truncate_chars("abcd", 2), "...");
+        assert_eq!(truncate_chars("", 0), "");
+        assert_eq!(truncate_chars("abc", 0), "...");
+    }
+
+    #[test]
+    fn clean_ascii_fast_path_and_mixed_unicode_escapes_match_semantics() {
+        let plain = "plain ascii\tline 1\nline 2\n";
+        assert_eq!(clean_text(plain), plain);
+        assert_eq!(clean_line(plain), "plain ascii\\x09line 1\\x0aline 2\\x0a");
+        assert_eq!(
+            clean_text("prefix \x1b[32mok\x1b[0m café \u{200b} suffix"),
+            "prefix ok café \\u{200b} suffix"
+        );
     }
 
     #[test]
