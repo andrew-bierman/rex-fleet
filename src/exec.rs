@@ -17,6 +17,12 @@ use crate::result::{ErrorKind, HostResult, State};
 use crate::rex::{NewSession, RexClient, whole_secs};
 use crate::store::{SCROLLBACK_WARN_LINES, Store};
 
+mod progress;
+use progress::Progress;
+
+/// How often a run that is still waiting says which hosts it waits for.
+const HEARTBEAT: Duration = Duration::from_secs(15);
+
 /// Sessions this run created and still owes a kill: session id to host.
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<RegistryInner>>);
@@ -401,6 +407,7 @@ pub async fn cleanup(ctx: &Arc<Ctx>, parallel: usize) -> HashMap<String, Result<
 /// permit is taken before its task is spawned, so `--parallel 1` really is one after another).
 /// `on_done` sees each terminal result as it lands; results whose session still needs a kill
 /// (interrupted, or the kill failed) are held until cleanup has run, so `killed` is final. Returns results in the order of `hosts`.
+/// When stderr is a terminal, each result and the hosts still running are also shown there.
 pub async fn fan_out(
     ctx: Arc<Ctx>,
     hosts: &[String],
@@ -412,9 +419,13 @@ pub async fn fan_out(
     let mut names = HashMap::new();
     let mut done: Vec<Option<HostResult>> = hosts.iter().map(|_| None).collect();
     let mut held: Vec<(usize, HostResult)> = Vec::new();
+    let mut progress = Progress::for_stderr(hosts.len());
+    let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut land =
         |joined: Result<(tokio::task::Id, (usize, HostResult)), tokio::task::JoinError>,
-         names: &HashMap<tokio::task::Id, usize>| {
+         names: &HashMap<tokio::task::Id, usize>,
+         progress: &mut Progress| {
             let (idx, res) = match joined {
                 Ok((_, pair)) => pair,
                 Err(e) => {
@@ -427,10 +438,12 @@ pub async fn fan_out(
                     )
                 }
             };
+            progress.stopped(idx);
             if res.interrupted() || res.kill_error.is_some() {
                 held.push((idx, res));
             } else {
                 on_done(&res);
+                progress.landed(&res);
                 done[idx] = Some(res);
             }
         };
@@ -439,7 +452,10 @@ pub async fn fan_out(
         let permit = loop {
             tokio::select! {
                 p = sem.clone().acquire_owned() => break p.ok(),
-                Some(joined) = set.join_next_with_id(), if !set.is_empty() => land(joined, &names),
+                Some(joined) = set.join_next_with_id(), if !set.is_empty() => {
+                    land(joined, &names, &mut progress);
+                }
+                _ = beat.tick(), if progress.enabled() => progress.heartbeat(),
             }
         };
         let (c, h) = (ctx.clone(), host.clone());
@@ -448,9 +464,15 @@ pub async fn fan_out(
             (idx, run_host(&c, &h, &c.label_for(idx)).await)
         });
         names.insert(handle.id(), idx);
+        progress.started(idx, host);
     }
-    while let Some(joined) = set.join_next_with_id().await {
-        land(joined, &names);
+    while !set.is_empty() {
+        tokio::select! {
+            Some(joined) = set.join_next_with_id() => land(joined, &names, &mut progress),
+            _ = beat.tick(), if progress.enabled() => progress.heartbeat(),
+            // Never a panic here: it would skip the cleanup below.
+            else => break,
+        }
     }
     // Always: this also catches a session whose task panicked or whose kill failed once.
     let mut kills = cleanup(&ctx, parallel).await;
@@ -459,8 +481,11 @@ pub async fn fan_out(
             settle_kill(&mut res, kill);
         }
         on_done(&res);
+        progress.landed(&res);
         done[idx] = Some(res);
     }
+    // Before the caller prints the summary, so the last lines do not land in the middle of it.
+    progress.finish().await;
     done.into_iter()
         .enumerate()
         .map(|(i, r)| {
