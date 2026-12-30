@@ -6,6 +6,7 @@ pub mod exec;
 pub mod history;
 pub mod hosts;
 pub mod inspect;
+pub mod recent;
 pub mod records;
 pub mod report;
 pub mod result;

@@ -33,6 +33,8 @@ pub enum ErrorKind {
     NotChecked,
     InvalidLabel,
     DuplicateLabel,
+    /// Left out by `--skip-recent`.
+    RecentFailure,
     Transport,
     Protocol,
     Cap,

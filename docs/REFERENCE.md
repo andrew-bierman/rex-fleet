@@ -53,6 +53,7 @@ Three commands: `fleet run` runs something, and [`fleet status` and `fleet show`
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--hosts SELECTORS` | every host Rex lists | Comma-separated labels or globs, matched ignoring case. A comma inside braces separates glob alternates (`web-{1,2}`; whitespace around an alternate is ignored). A selector that matches nothing is an error before anything runs. |
+| `--skip-recent DURATION` | off | Skip a host whose newest result in the last DURATION was `failed`, `unreachable` or `timeout`, whatever the command was. A host that has finished `ok` since then runs again. The skipped host is not probed, so a dead one no longer costs a `--check-timeout`. It is reported as `skipped` with the failure's age and run id, which makes the exit code 2 (64 when no host is left). Results that say nothing about the host do not count: `skipped`, interrupted, or trouble on this machine such as a reachability check that did not run. So a skipped host is tried again once DURATION has passed. The failures come from the [state directory](#configuration) on this machine. |
 | `--timeout DURATION` | `60s` | How long to wait for the command on each host. On expiry the host is `timeout` and its session is killed. Durations are more than zero and at most 7 days. |
 | `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). `rex` enforces it; if it does not answer, fleet gives up 5 seconds later. |
 | `--call-timeout DURATION` | `10s` | Limit for each short rex call (`new`, `capture`, `kill`). |

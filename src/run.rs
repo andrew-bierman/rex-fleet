@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 use crate::classify::describe;
 use crate::cli::RunArgs;
 use crate::exec::{Ctx, Registry, fan_out, manual_cleanup};
+use crate::history::History;
 use crate::hosts::{self, HostEntry, Reach};
+use crate::recent::{self, Failure};
 use crate::records::{CMD_BYTES, Common, HostEvent, RunFinish, RunStart, truncate_cmd};
 use crate::report::{
     Disposition, PlanView, Planned, err, render_dry_run, render_plan, render_summary,
@@ -368,10 +370,14 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
         .iter()
         .map(|h| !seen.insert(h.label.to_ascii_lowercase()))
         .collect();
+    let now = now_ms();
+    let failed = recent_failures(args.skip_recent, now)?;
+    let recent = |label: &str| failed.get(&label.to_ascii_lowercase());
+    // Hosts that failed lately are not probed either: a dead one costs the whole check timeout.
     let valid: Vec<String> = selected
         .iter()
         .zip(&dup)
-        .filter(|(h, d)| valid_label(&h.label) && !**d)
+        .filter(|(h, d)| valid_label(&h.label) && !**d && recent(&h.label).is_none())
         .map(|(h, _)| h.label.clone())
         .collect();
     let reach = reachability(rex, &valid, args).await;
@@ -406,6 +412,16 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
                     },
                 };
             }
+            if let Some(failure) = recent(&h.label) {
+                return Planned {
+                    label: h.label.clone(),
+                    real: h.label,
+                    disposition: Disposition::Skipped {
+                        kind: ErrorKind::RecentFailure,
+                        detail: failure.describe(now),
+                    },
+                };
+            }
             let disposition = match &reach {
                 Err((kind, detail)) => Disposition::Unreachable {
                     kind: *kind,
@@ -430,6 +446,20 @@ async fn plan_hosts(rex: &RexClient, args: &RunArgs) -> Result<Vec<Planned>, Fai
             }
         })
         .collect())
+}
+
+/// Hosts `--skip-recent` leaves out. Records that cannot be read stop the run: going on would
+/// use the very hosts the flag was given to avoid.
+fn recent_failures(
+    window: Option<Duration>,
+    now_ms: u64,
+) -> Result<HashMap<String, Failure>, Fail> {
+    let Some(window) = window else {
+        return Ok(HashMap::new());
+    };
+    let history = History::new(Store::default_dir()?);
+    recent::failures(&history, window, now_ms)
+        .map_err(|e| Fail::Internal(e.context("--skip-recent could not read the run records")))
 }
 
 type ReachMap = HashMap<String, Reach>;

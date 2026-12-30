@@ -35,6 +35,7 @@ fn run_help_lists_every_flag_and_the_exit_codes() {
     assert_eq!(code, 0);
     for flag in [
         "--hosts",
+        "--skip-recent",
         "--timeout",
         "--check-timeout",
         "--call-timeout",
