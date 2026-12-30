@@ -1,5 +1,6 @@
 use clap::Parser;
 use rex_fleet::cli::{Cli, Cmd};
+use rex_fleet::inspect;
 use rex_fleet::report::err;
 use rex_fleet::run::{Fail, run};
 use rex_fleet::sanitize::clean_line;
@@ -16,8 +17,12 @@ async fn main() {
             std::process::exit(code);
         }
     };
-    let Cmd::Run(args) = cli.command;
-    let code = match run(args).await {
+    let done = match cli.command {
+        Cmd::Run(args) => run(args).await,
+        Cmd::Status(args) => inspect::status(&args),
+        Cmd::Show(args) => inspect::show(&args),
+    };
+    let code = match done {
         Ok(code) => code,
         Err(Fail::Usage(msg)) => {
             err(&format!("fleet: {}\n", clean_line(&msg)));
