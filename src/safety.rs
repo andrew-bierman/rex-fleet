@@ -78,18 +78,55 @@ static LONG_NAME: LazyLock<Regex> = LazyLock::new(|| {
 static COMMIT_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-f]{40}$").expect("static regex"));
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn pair_ends_with_ignore_ascii_case(a: &str, b: &str, suffix: &str) -> bool {
+    let total = a.len() + b.len();
+    if total < suffix.len() {
+        return false;
+    }
+    let skip = total - suffix.len();
+    let a_part = if skip < a.len() {
+        &a.as_bytes()[skip..]
+    } else {
+        &[]
+    };
+    let b_part = &b.as_bytes()[skip.saturating_sub(a.len())..];
+    let (s1, s2) = suffix.as_bytes().split_at(a_part.len());
+    a_part.eq_ignore_ascii_case(s1) && b_part.eq_ignore_ascii_case(s2)
+}
+
 /// Whether a name built from a secret keyword and what follows it really names a secret:
 /// not a count (`max_tokens`), an author, an `...Authentication` switch, or a file to read.
 fn names_a_secret(keyword: &str, tail: &str) -> bool {
-    let (keyword, tail) = (keyword.to_ascii_lowercase(), tail.to_ascii_lowercase());
-    let count = keyword == "token"
-        && tail
-            .strip_prefix('s')
-            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()));
-    let author = keyword == "auth" && tail.starts_with("or") && !tail.starts_with("ori");
-    let switch = format!("{keyword}{tail}").ends_with("authentication");
-    let file = tail.ends_with("file") || tail.ends_with("path");
-    let tokenizer = keyword == "token" && tail.starts_with("iz");
+    let count = keyword.eq_ignore_ascii_case("token")
+        && starts_with_ignore_ascii_case(tail, "s")
+        && !tail[1..].starts_with(|c: char| c.is_ascii_alphabetic());
+    let author = keyword.eq_ignore_ascii_case("auth")
+        && starts_with_ignore_ascii_case(tail, "or")
+        && !starts_with_ignore_ascii_case(tail, "ori");
+    let switch = pair_ends_with_ignore_ascii_case(keyword, tail, "authentication");
+    let file =
+        ends_with_ignore_ascii_case(tail, "file") || ends_with_ignore_ascii_case(tail, "path");
+    let tokenizer =
+        keyword.eq_ignore_ascii_case("token") && starts_with_ignore_ascii_case(tail, "iz");
     !(count || author || switch || file || tokenizer)
 }
 
@@ -114,8 +151,7 @@ fn is_switch_value(value: &str) -> bool {
 
 /// The value is not a secret itself: read on the host, a yes/no setting, or the path of a key.
 fn is_harmless_value(name: &str, value: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let key_path = name.contains("private")
+    let key_path = contains_ignore_ascii_case(name, "private")
         && value
             .trim_start_matches(['"', '\''])
             .starts_with(['/', '~', '.']);
@@ -148,15 +184,15 @@ fn is_shell_expansion(value: &str) -> bool {
         '{' => rest[1..].contains('}'),
         '?' | '#' | '@' | '*' | '$' | '!' | '-' | '0'..='9' => true,
         'A'..='Z' | '_' => {
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
-                .collect();
-            !name.is_empty()
-                && !rest[name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_lowercase())
+            let name_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+                .count();
+            name_len > 0
+                && !rest
+                    .as_bytes()
+                    .get(name_len)
+                    .is_some_and(u8::is_ascii_lowercase)
         }
         _ => false,
     }
@@ -362,34 +398,69 @@ fn script_carries(arg: &str) -> Option<&'static str> {
     })
 }
 
+enum SecretReason {
+    Assignment,
+    Flag,
+    Bearer,
+    KnownToken,
+    UrlPassword,
+    PasswordOperand,
+    LongBlob,
+    Script(&'static str),
+}
+
+impl SecretReason {
+    fn describe(self, arg_number: usize) -> String {
+        match self {
+            SecretReason::Assignment => {
+                format!("argument {arg_number} looks like KEY=value for a secret")
+            }
+            SecretReason::Flag => format!("argument {arg_number} is a secret-looking flag"),
+            SecretReason::Bearer => format!("argument {arg_number} contains a bearer token"),
+            SecretReason::KnownToken => {
+                format!("argument {arg_number} contains a token in a well-known format")
+            }
+            SecretReason::UrlPassword => {
+                format!("argument {arg_number} contains a URL with a password")
+            }
+            SecretReason::PasswordOperand => {
+                format!("argument {arg_number} is a password for a command")
+            }
+            SecretReason::LongBlob => format!("argument {arg_number} is a long token-like string"),
+            SecretReason::Script(what) => {
+                format!("argument {arg_number} is a script carrying {what}")
+            }
+        }
+    }
+}
+
+fn classify_secret_arg(argv: &[String], i: usize) -> Option<SecretReason> {
+    let arg = &argv[i];
+    if has_secret_assignment(arg) || is_secret_flag_assignment(arg) {
+        Some(SecretReason::Assignment)
+    } else if is_secret_flag_with(arg, argv.get(i + 1)) {
+        Some(SecretReason::Flag)
+    } else if has_bearer_token(arg) {
+        Some(SecretReason::Bearer)
+    } else if KNOWN_TOKEN.is_match(arg) {
+        Some(SecretReason::KnownToken)
+    } else if has_url_password(arg) {
+        Some(SecretReason::UrlPassword)
+    } else if is_password_operand(argv, i) {
+        Some(SecretReason::PasswordOperand)
+    } else if is_long_blob(arg) {
+        Some(SecretReason::LongBlob)
+    } else {
+        script_carries(arg).map(SecretReason::Script)
+    }
+}
+
 /// Arguments that look like they carry a secret, with the reason for each. A heuristic, not
 /// a guarantee: argv is visible in `ps` on the target and, unless redacted, in run records.
 pub fn secret_args(argv: &[String]) -> Vec<(usize, String)> {
-    let mut hits = Vec::new();
-    for (i, arg) in argv.iter().enumerate() {
-        let n = i + 1;
-        let why = if has_secret_assignment(arg) || is_secret_flag_assignment(arg) {
-            format!("argument {n} looks like KEY=value for a secret")
-        } else if is_secret_flag_with(arg, argv.get(i + 1)) {
-            format!("argument {n} is a secret-looking flag")
-        } else if has_bearer_token(arg) {
-            format!("argument {n} contains a bearer token")
-        } else if KNOWN_TOKEN.is_match(arg) {
-            format!("argument {n} contains a token in a well-known format")
-        } else if has_url_password(arg) {
-            format!("argument {n} contains a URL with a password")
-        } else if is_password_operand(argv, i) {
-            format!("argument {n} is a password for a command")
-        } else if is_long_blob(arg) {
-            format!("argument {n} is a long token-like string")
-        } else if let Some(what) = script_carries(arg) {
-            format!("argument {n} is a script carrying {what}")
-        } else {
-            continue;
-        };
-        hits.push((i, why));
-    }
-    hits
+    (0..argv.len())
+        .filter_map(|i| classify_secret_arg(argv, i).map(|reason| (i, reason.describe(i + 1))))
+        .collect()
 }
 
 pub fn secret_hits(argv: &[String]) -> Vec<String> {
@@ -400,17 +471,18 @@ pub const REDACTED: &str = "<redacted>";
 
 /// `argv` with every flagged argument, and the value after a secret-looking flag, replaced.
 pub fn redact(argv: &[String]) -> Vec<String> {
-    let flagged = secret_args(argv);
     let mut out = argv.to_vec();
-    for (i, _) in &flagged {
-        out[*i] = REDACTED.into();
-        // Only the value after a secret-looking flag is redacted, not the next flag or
-        // a redirect that reads the value from a file on the host.
-        if is_secret_flag(&argv[*i])
-            && let Some(next) = out.get_mut(i + 1)
-            && !next.starts_with(['-', '<', '>', '|', '&', ';'])
-        {
-            *next = REDACTED.into();
+    for (i, arg) in argv.iter().enumerate() {
+        if classify_secret_arg(argv, i).is_some() {
+            out[i] = REDACTED.into();
+            // Only the value after a secret-looking flag is redacted, not the next flag or
+            // a redirect that reads the value from a file on the host.
+            if is_secret_flag(arg)
+                && let Some(next) = out.get_mut(i + 1)
+                && !next.starts_with(['-', '<', '>', '|', '&', ';'])
+            {
+                *next = REDACTED.into();
+            }
         }
     }
     out

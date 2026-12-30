@@ -141,31 +141,98 @@ fn cap_bytes(text: &mut String, max: usize) {
     }
 }
 
+/// Byte counter implementing `std::io::Write` to measure serialized JSON length without allocating.
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialized compact JSON length in bytes, without allocating a `String`.
+pub fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = CountingWriter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Trim a JSON array field from the back so the enclosing object fits in `limit` bytes.
+/// Measures each element once instead of re-serializing the whole object per popped item.
+/// When `only_if_fits` is true, leaves `value` untouched unless emptying the array would fit.
+/// Returns `true` when `value` fits within `limit` bytes afterwards.
+fn trim_array_to_fit(
+    value: &mut Value,
+    field: &str,
+    trunc_field: &str,
+    limit: usize,
+    only_if_fits: bool,
+) -> bool {
+    if json_len(value) <= limit {
+        return true;
+    }
+    let Some(Value::Array(arr)) = value.get_mut(field) else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let mut items = std::mem::take(arr);
+    let prev_trunc = value.get(trunc_field).cloned();
+    value[trunc_field] = Value::Bool(true);
+    let base_len = json_len(value);
+    if base_len > limit {
+        if only_if_fits {
+            if let Some(prev) = prev_trunc {
+                value[trunc_field] = prev;
+            } else if let Some(obj) = value.as_object_mut() {
+                obj.remove(trunc_field);
+            }
+            if let Some(Value::Array(arr)) = value.get_mut(field) {
+                *arr = items;
+            }
+        }
+        return false;
+    }
+    let mut used = base_len;
+    let mut keep = 0usize;
+    for item in &items {
+        let extra = json_len(item).saturating_add(usize::from(keep > 0));
+        if used.saturating_add(extra) > limit {
+            break;
+        }
+        used += extra;
+        keep += 1;
+    }
+    items.truncate(keep);
+    if let Some(Value::Array(arr)) = value.get_mut(field) {
+        *arr = items;
+    }
+    true
+}
+
 /// Shrink a record so its line fits `limit` bytes: free text first (`cmd`, then `error`, then any other
 /// long text field), then leftover orphan ids, then the host list. Fails only if a record is still too big after that.
 pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
-    let size = |v: &Value| {
-        serde_json::to_string(v)
-            .map(|s| s.len())
-            .unwrap_or(usize::MAX)
-    };
+    if json_len(value) <= limit {
+        return Ok(());
+    }
     // When the host list alone is over the limit, no cut to `cmd` can make the record fit:
     // trim the list first (every host has its own `host_event`) and keep the command.
-    let mut without_hosts = value.clone();
-    if let Some(hosts) = without_hosts.get_mut("hosts_selected") {
-        *hosts = serde_json::json!([]);
-    }
-    while size(value) > limit
-        && size(&without_hosts) <= limit
-        && let Some(Value::Array(hosts)) = value.get_mut("hosts_selected")
-        && hosts.pop().is_some()
-    {
-        value["hosts_selected_trunc"] = Value::Bool(true);
+    if trim_array_to_fit(value, "hosts_selected", "hosts_selected_trunc", limit, true) {
+        return Ok(());
     }
     let mut budget = CMD_BYTES;
-    while size(value) > limit && budget > 64 {
+    while json_len(value) > limit && budget > 64 {
         budget /= 2;
-        if let Some(Value::Array(cmd)) = value.get("cmd").cloned() {
+        if let Some(cmd) = value.get("cmd").and_then(Value::as_array) {
             let argv: Vec<String> = cmd
                 .iter()
                 .filter_map(|a| a.as_str().map(String::from))
@@ -176,16 +243,20 @@ pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
                 value["cmd_trunc"] = Value::Bool(true);
             }
         }
-        if let Some(Value::String(e)) = value.get("error").cloned() {
-            value["error"] = Value::String(crate::sanitize::truncate_chars(&e, budget.min(300)));
+        if let Some(e) = value.get("error").and_then(Value::as_str) {
+            let max_err = budget.min(300);
+            if e.len() > max_err {
+                let trimmed = crate::sanitize::truncate_chars(e, max_err);
+                value["error"] = Value::String(trimmed);
+            }
         }
     }
     // Free text that is not the command or the error (`user`, `rex_version`, `kill_error`, ...)
     // comes from the environment or a remote and has no bound of its own. Cut it before
     // giving up on the record, so one hostile or oversized field cannot lose a whole line.
     for cap in [256, 96] {
-        if size(value) <= limit {
-            break;
+        if json_len(value) <= limit {
+            return Ok(());
         }
         if let Some(fields) = value.as_object_mut() {
             for field in fields.values_mut() {
@@ -195,23 +266,23 @@ pub fn fit_to_limit(value: &mut Value, limit: usize) -> Result<()> {
             }
         }
     }
-    while size(value) > limit {
-        let Some(Value::Array(ids)) = value.get_mut("orphans_killed") else {
-            break;
-        };
-        if ids.pop().is_none() {
-            break;
-        }
-        value["orphans_killed_trunc"] = Value::Bool(true);
+    if trim_array_to_fit(
+        value,
+        "orphans_killed",
+        "orphans_killed_trunc",
+        limit,
+        false,
+    ) {
+        return Ok(());
     }
-    while size(value) > limit {
-        let Some(Value::Array(hosts)) = value.get_mut("hosts_selected") else {
-            bail!("record does not fit in {limit} bytes");
-        };
-        if hosts.pop().is_none() {
-            bail!("record does not fit in {limit} bytes");
-        }
-        value["hosts_selected_trunc"] = Value::Bool(true);
+    if !trim_array_to_fit(
+        value,
+        "hosts_selected",
+        "hosts_selected_trunc",
+        limit,
+        false,
+    ) {
+        bail!("record does not fit in {limit} bytes");
     }
     Ok(())
 }
@@ -403,5 +474,27 @@ mod tests {
             serde_json::to_value(HostEvent::finished(Common::new(5, "RUN", "m"), &r)).unwrap();
         fit_to_limit(&mut v, 4095).unwrap();
         assert!(v.get("orphans_killed_trunc").is_none());
+    }
+
+    #[test]
+    fn json_len_matches_serde_to_string_and_scales_to_thousands_of_hosts() {
+        let hosts: Vec<String> = (0..5_000)
+            .map(|i| format!("web-edge-us-east-{i:04}"))
+            .collect();
+        let mut v = run_start(vec!["uptime".into()], hosts);
+        assert_eq!(json_len(&v), serde_json::to_string(&v).unwrap().len());
+        fit_to_limit(&mut v, 4095).unwrap();
+        let serialized = serde_json::to_string(&v).unwrap();
+        assert_eq!(json_len(&v), serialized.len());
+        assert!(serialized.len() <= 4095, "{} bytes", serialized.len());
+        // Adding back one more host would have overflowed the limit.
+        assert!(
+            serialized.len() > 4060,
+            "kept maximal prefix: {}",
+            serialized.len()
+        );
+        assert_eq!(v["hosts_selected_trunc"], true);
+        assert_eq!(v["cmd"], serde_json::json!(["uptime"]));
+        assert_eq!(v["cmd_trunc"], false);
     }
 }

@@ -55,9 +55,14 @@ impl Store {
     }
 
     pub fn append<T: Serialize>(&self, ts_ms: u64, record: &T) -> Result<()> {
-        let mut value = serde_json::to_value(record)?;
-        fit_to_limit(&mut value, MAX_LINE_BYTES - 1)?;
-        let mut line = serde_json::to_string(&value)?;
+        // Fast path: serialize directly without allocating a `serde_json::Value` DOM when the
+        // line already fits within `MAX_LINE_BYTES` (the common case for >99% of records).
+        let mut line = serde_json::to_string(record)?;
+        if line.len() >= MAX_LINE_BYTES {
+            let mut value = serde_json::to_value(record)?;
+            fit_to_limit(&mut value, MAX_LINE_BYTES - 1)?;
+            line = serde_json::to_string(&value)?;
+        }
         line.push('\n');
         if line.len() > MAX_LINE_BYTES {
             bail!(
@@ -78,15 +83,15 @@ impl Store {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("making {} private", path.display()))?;
         }
-        // A write cut short by a full disk leaves half a line. Start on a new one, so that
-        // fragment cannot swallow this record too. Only under the lock: without it, another
-        // run's line that is just being written looks the same.
+        // A write cut short by a full disk leaves half a line. Terminate that fragment under
+        // the lock before appending our record so the fragment cannot swallow this record and
+        // the record write itself still stays within `MAX_LINE_BYTES`.
         if file.lock().is_ok() && file.metadata()?.len() > 0 {
             let mut last = [0u8];
             file.seek(SeekFrom::End(-1))?;
             file.read_exact(&mut last)?;
             if last != *b"\n" {
-                line.insert(0, '\n');
+                file.write_all(b"\n")?;
             }
         }
         let written = file.write(line.as_bytes())?;
@@ -382,5 +387,35 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(lines[i]).unwrap();
             assert_eq!(v["n"], n);
         }
+    }
+
+    #[test]
+    fn max_size_record_after_unterminated_fragment_stays_whole_and_within_limit() {
+        #[derive(Serialize)]
+        struct Full {
+            #[serde(flatten)]
+            common: Common,
+            kind: &'static str,
+            hosts_selected: Vec<String>,
+        }
+        let dir = scratch();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let ts = 1_795_499_300_000;
+        let path = store.day_file(ts);
+        fs::write(&path, r#"{"kind":"partial"#).unwrap();
+        let rec = Full {
+            common: Common::new(ts, "RUN", "machine"),
+            kind: "run_start",
+            hosts_selected: (0..400).map(|i| format!("host-{i:04}")).collect(),
+        };
+        store.append(ts, &rec).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0], r#"{"kind":"partial"#);
+        assert!(lines[1].len() < MAX_LINE_BYTES, "{}", lines[1].len());
+        let v: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(v["kind"], "run_start");
+        assert_eq!(v["hosts_selected_trunc"], true);
     }
 }
