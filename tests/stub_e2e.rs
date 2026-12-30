@@ -563,3 +563,104 @@ fn an_interrupt_during_the_run_kills_every_session_it_created() {
         );
     }
 }
+
+/// The arguments of the last `hosts check` call.
+fn last_check(b: &Bench) -> String {
+    std::fs::read_to_string(b.dir.join("calls.log"))
+        .unwrap()
+        .lines()
+        .rfind(|l| l.contains("\thosts-check\t"))
+        .expect("a hosts check")
+        .to_string()
+}
+
+#[test]
+fn skip_recent_leaves_out_a_failed_host_until_it_has_worked_again() {
+    let b = Bench::new("skip-recent", &["web-1", "web-2"]);
+    b.hook(
+        "wait.web-2",
+        "echo '{\"exit_code\":3}'\necho 'exit status 3' >&2\nexit 3\n",
+    );
+    let skip = ["run", "--yes", "--skip-recent", "1h", "--", "uptime"];
+    // Nothing is recorded yet, so nothing is skipped.
+    let (code, out, err) = b.run(&skip);
+    assert_eq!(code, 1, "{out}{err}");
+
+    for _ in 0..2 {
+        let before = b.count("new");
+        let (code, out, err) = b.run(&skip);
+        assert_eq!(code, 2, "{out}{err}");
+        assert!(err.contains("2 selected, 1 will run"), "{err}");
+        assert!(
+            err.contains("failed ") && err.contains(" ago in run "),
+            "{err}"
+        );
+        assert_eq!(b.count("new"), before + 1);
+        let check = last_check(&b);
+        assert!(
+            check.contains("web-1") && !check.contains("web-2"),
+            "{check}"
+        );
+    }
+    let skipped = b
+        .records()
+        .into_iter()
+        .rfind(|r| r["kind"] == "host_event" && r["host"] == "web-2")
+        .unwrap();
+    assert_eq!(skipped["state"], "skipped");
+    assert_eq!(skipped["error_kind"], "recent_failure");
+
+    // A plan says the same, and writes nothing.
+    let lines = b.record_lines().len();
+    let (code, out, _) = b.run(&["run", "--dry", "--skip-recent", "1h", "--", "uptime"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("2 selected, 1 will run"), "{out}");
+    assert_eq!(b.record_lines().len(), lines);
+
+    // Once it has worked again, it is no longer skipped.
+    std::fs::remove_file(b.dir.join("wait.web-2.sh")).unwrap();
+    assert_eq!(b.run(&["run", "--yes", "--", "uptime"]).0, 0);
+    let (code, out, err) = b.run(&skip);
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+#[test]
+fn a_reachability_check_that_did_not_run_does_not_get_the_fleet_skipped() {
+    let b = Bench::new("skip-recent-check", &["web-1", "web-2"]);
+    b.hook("hosts-check", "echo 'registry locked' >&2\nexit 1\n");
+    assert_eq!(b.run(&["run", "--yes", "--", "uptime"]).0, 2);
+    assert_eq!(b.host_event("web-1")["error_kind"], "check_failed");
+    std::fs::remove_file(b.dir.join("hosts-check.sh")).unwrap();
+    let (code, out, err) = b.run(&["run", "--yes", "--skip-recent", "1h", "--", "uptime"]);
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+#[test]
+fn skip_recent_with_no_host_left_runs_nothing_and_probes_nothing() {
+    let b = Bench::new("skip-recent-all", &["web-1"]);
+    b.hosts(&["web-1"], "down");
+    assert_eq!(b.run(&["run", "--yes", "--", "uptime"]).0, 2);
+    b.hosts(&["web-1"], "reachable");
+    let (checks, lines) = (b.count("hosts-check"), b.record_lines().len());
+    let (code, _, err) = b.run(&["run", "--yes", "--skip-recent", "1h", "--", "uptime"]);
+    assert_eq!(code, 64, "{err}");
+    assert!(
+        err.contains("unreachable ") && err.contains("nothing ran"),
+        "{err}"
+    );
+    assert_eq!(b.count("hosts-check"), checks);
+    assert_eq!(b.count("new"), 0);
+    // The refusal is not a run, so it cannot keep the host skipped.
+    assert_eq!(b.record_lines().len(), lines);
+}
+
+#[test]
+fn skip_recent_refuses_to_run_when_the_records_cannot_be_read() {
+    let b = Bench::new("skip-recent-unreadable", &["web-1"]);
+    std::fs::create_dir_all(b.state()).unwrap();
+    std::fs::write(b.state().join("runs"), "not a directory").unwrap();
+    let (code, _, err) = b.run(&["run", "--yes", "--skip-recent", "1h", "--", "uptime"]);
+    assert_eq!(code, 70, "{err}");
+    assert!(err.contains("--skip-recent could not read"), "{err}");
+    assert_eq!(b.count("new"), 0);
+}

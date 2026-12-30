@@ -26,6 +26,57 @@ pub struct Cli {
 pub enum Cmd {
     /// Run a command on the selected Rex hosts
     Run(RunArgs),
+    /// List past runs, newest first
+    Status(StatusArgs),
+    /// Show one past run: each host's result and saved output
+    Show(ShowArgs),
+}
+
+const INSPECT_HELP: &str = "\
+Reads the run records only: Rex is not called and nothing is written.
+
+EXIT CODES:
+  0    printed (whatever the run's own result was)
+  64   usage error, or no such run or host
+  70   the records could not be read
+
+ENVIRONMENT:
+  REX_FLEET_DIR     state directory (default: $XDG_STATE_HOME/rex-fleet or ~/.local/state/rex-fleet)";
+
+#[derive(Args, Debug)]
+#[command(after_help = INSPECT_HELP)]
+pub struct StatusArgs {
+    /// Most runs to list
+    #[arg(short = 'n', long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..), value_name = "N")]
+    pub limit: u16,
+
+    /// Print one JSON document instead of a table
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+#[command(after_help = INSPECT_HELP)]
+pub struct ShowArgs {
+    /// `latest`, a run id, or the start of one that no other run shares
+    #[arg(default_value = "latest", value_name = "RUN")]
+    pub run: String,
+
+    /// Only this host
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Lines of each host's saved output to print (0 for none)
+    #[arg(long, default_value_t = 10, value_name = "LINES")]
+    pub tail: usize,
+
+    /// Print all of the saved output
+    #[arg(long, conflicts_with = "tail")]
+    pub full: bool,
+
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -34,6 +85,10 @@ pub struct RunArgs {
     /// Hosts to run on: comma-separated labels or globs (default: every host Rex lists)
     #[arg(long, value_name = "SELECTORS")]
     pub hosts: Option<String>,
+
+    /// Skip hosts whose newest result in the last DURATION was failed, unreachable or timeout
+    #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
+    pub skip_recent: Option<Duration>,
 
     /// How long to wait for the command on each host
     #[arg(long, default_value = "60s", value_parser = parse_duration, value_name = "DURATION")]
@@ -137,7 +192,9 @@ mod tests {
             "fleet", "run", "--dry", "--hosts", "a,b", "--", "bash", "-c", "x; y",
         ])
         .unwrap();
-        let Cmd::Run(a) = cli.command;
+        let Cmd::Run(a) = cli.command else {
+            panic!("not a run");
+        };
         assert!(a.dry);
         assert_eq!(a.command, ["bash", "-c", "x; y"]);
         assert!(Cli::try_parse_from(["fleet", "run", "uptime"]).is_err());

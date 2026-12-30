@@ -8,9 +8,9 @@ fn read(path: &str) -> String {
         .unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-fn help_flags() -> Vec<String> {
+fn help_flags(command: &str) -> Vec<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_fleet"))
-        .args(["run", "--help"])
+        .args([command, "--help"])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -28,8 +28,11 @@ fn help_flags() -> Vec<String> {
 #[test]
 fn readme_documents_every_flag() {
     let reference = read("docs/REFERENCE.md");
-    let flags = help_flags();
+    let mut flags = help_flags("run");
     assert!(flags.len() >= 10, "{flags:?}");
+    for command in ["status", "show"] {
+        flags.extend(help_flags(command));
+    }
     for f in flags {
         assert!(
             reference.contains(&format!("`{f}")),
