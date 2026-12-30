@@ -1062,6 +1062,10 @@ fn stand_ins_carry_position_in_records_without_touching_other_hosts() {
     assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
 }
 
+fn count_calls(lab: &Lab, host: &str, sub: &str) -> usize {
+    lab.calls_to(host).iter().filter(|s| *s == sub).count()
+}
+
 fn event_sessions_on_server(lab: &Lab) -> Vec<String> {
     lab.servers[0].sessions()
 }
@@ -1329,6 +1333,90 @@ fn keep_panes_still_kills_a_command_whose_wait_failed() {
         lab.servers[0].sessions()
     );
     assert!(!stdout.contains("left running"), "{stdout}");
+    assert_eq!(
+        count_calls(&lab, "alpha", "wait"),
+        1 + rex_fleet::rex::MAX_REATTACH as usize,
+        "re-attaching must be bounded: {:?}",
+        lab.calls()
+    );
+}
+
+#[test]
+fn a_connection_dropped_while_waiting_is_attached_again() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&[
+        "--yes",
+        "--timeout",
+        "30s",
+        "--",
+        "sh",
+        "-c",
+        "sleep 2; echo done",
+    ]);
+    cmd.env("FLEET_SHIM_WAIT_FAIL_TIMES", "1");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{stdout}");
+    let e = lab.event("alpha");
+    assert_eq!(e["state"], "ok", "{e}");
+    assert_eq!(e["exit_code"], 0, "{e}");
+    assert!(lab.output_of(&e).contains("done"));
+    for (sub, times) in [("new", 1), ("wait", 2), ("ls", 1)] {
+        assert_eq!(
+            count_calls(&lab, "alpha", sub),
+            times,
+            "{sub}: {:?}",
+            lab.calls()
+        );
+    }
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
+}
+
+#[test]
+fn a_host_that_does_not_answer_the_probe_is_not_waited_on_again() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "sleep", "300"]);
+    cmd.env("FLEET_SHIM_WAIT_FAIL", "1")
+        .env("FLEET_SHIM_LS_FAIL", "1");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{stdout}");
+    let e = lab.event("alpha");
+    assert_eq!(e["error_kind"], "transport", "{e}");
+    assert_eq!(e["error"], "shim: connection reset by peer", "{e}");
+    assert_eq!(e["killed"], true, "{e}");
+    for sub in ["wait", "ls"] {
+        assert_eq!(
+            count_calls(&lab, "alpha", sub),
+            1,
+            "{sub}: {:?}",
+            lab.calls()
+        );
+    }
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
+}
+
+#[test]
+fn a_capture_that_fails_once_is_retried_and_keeps_the_output() {
+    need_rex!();
+    let lab = lab_with_hosts(&["alpha"]);
+    let mut cmd = lab.command(&["--yes", "--", "echo", "hi"]);
+    cmd.env("FLEET_SHIM_CAPTURE_FAIL_TIMES", "1");
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{stdout}");
+    let e = lab.event("alpha");
+    assert_eq!(e["state"], "ok", "{e}");
+    assert!(lab.output_of(&e).contains("hi"));
+    assert_eq!(
+        count_calls(&lab, "alpha", "capture"),
+        2,
+        "one failed capture, one retry: {:?}",
+        lab.calls()
+    );
+    assert!(lab.servers[0].sessions().is_empty(), "leaked sessions");
 }
 
 #[test]
