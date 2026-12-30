@@ -3,6 +3,7 @@
 pub mod classify;
 pub mod cli;
 pub mod exec;
+pub mod health;
 pub mod history;
 pub mod hosts;
 pub mod inspect;

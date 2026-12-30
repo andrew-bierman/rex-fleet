@@ -30,7 +30,7 @@ fn readme_documents_every_flag() {
     let reference = read("docs/REFERENCE.md");
     let mut flags = help_flags("run");
     assert!(flags.len() >= 10, "{flags:?}");
-    for command in ["status", "show"] {
+    for command in ["status", "show", "health"] {
         flags.extend(help_flags(command));
     }
     for f in flags {

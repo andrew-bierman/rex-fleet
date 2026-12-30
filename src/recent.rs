@@ -25,23 +25,29 @@ pub struct Failure {
 impl Failure {
     /// `timeout 4m ago in run 01K...`.
     pub fn describe(&self, now_ms: u64) -> String {
-        let secs = now_ms.saturating_sub(self.at) / 1000;
-        // Two units would be noise in a table cell: `1h 59m 3s` is `1h`.
-        let (n, unit) = match secs {
-            0..60 => (secs, 's'),
-            60..3600 => (secs / 60, 'm'),
-            3600..86_400 => (secs / 3600, 'h'),
-            _ => (secs / 86_400, 'd'),
-        };
         format!(
-            "{} {n}{unit} ago in run {}",
+            "{} {} ago in run {}",
             self.state.as_str(),
+            age(self.at, now_ms),
             self.run_id
         )
     }
 }
 
-fn tells_about_the_host(h: &HostRecord) -> bool {
+/// `4m`. Two units would be noise in a table cell: `1h 59m 3s` is `1h`.
+pub(crate) fn age(at_ms: u64, now_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(at_ms) / 1000;
+    let (n, unit) = match secs {
+        0..60 => (secs, 's'),
+        60..3600 => (secs / 60, 'm'),
+        3600..86_400 => (secs / 3600, 'h'),
+        _ => (secs / 86_400, 'd'),
+    };
+    format!("{n}{unit}")
+}
+
+/// False for a result that was not the host's doing.
+pub(crate) fn tells_about_the_host(h: &HostRecord) -> bool {
     use ErrorKind::{CheckFailed, CheckUnparsed, Internal, Interrupted, NotChecked, Store};
     h.result.state != State::Skipped
         && !matches!(

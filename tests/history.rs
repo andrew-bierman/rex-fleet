@@ -1,4 +1,4 @@
-//! `fleet status` and `fleet show` as a user runs them: over records written by real
+//! `fleet status`, `fleet show` and `fleet health` as a user runs them: over records written by real
 //! `fleet run`s against `tests/fixtures/scripted-rex`, then damaged by hand.
 
 use std::path::{Path, PathBuf};
@@ -272,4 +272,49 @@ fn show_tail_slices_crlf_and_unterminated_ansi_output_cleanly() {
         doc["results"][0]["output"],
         "mid\nlast \u{1b}[32mok\u{1b}[0m\n"
     );
+}
+
+#[test]
+fn health_sums_up_hosts_across_runs_and_check_reports_the_failing_ones() {
+    let b = Bench::new("health", &["web-1", "web-2"]);
+    // Nothing recorded: fine to look at, but no reason for a check to pass.
+    let (code, out, err) = b.read(&["health"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("no host results since "), "{out}");
+    assert_eq!(b.read(&["health", "--check"]).0, 1);
+    assert!(!b.dir.join("state").exists());
+
+    assert_eq!(b.run(&["--", "uptime"]), 0);
+    assert_eq!(b.read(&["health", "--check"]).0, 0);
+    b.hook(
+        "wait.web-2",
+        "echo '{\"exit_code\":3}'\necho 'exit status 3' >&2\nexit 3\n",
+    );
+    assert_eq!(b.run(&["--", "uptime"]), 1);
+    assert_eq!(b.run(&["--", "uptime"]), 1);
+
+    let (code, out, err) = b.read(&["health"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.find("web-2") < out.find("web-1"), "{out}");
+    assert!(out.contains("1 of 2 host(s) failing"), "{out}");
+    assert!(
+        out.contains("33% (1/3)") && out.contains("100% (3/3)"),
+        "{out}"
+    );
+
+    let doc = b.json(&["health", "--json"]);
+    assert_eq!(doc["failing"], 1);
+    let bad = &doc["hosts"][0];
+    assert_eq!(bad["host"], "web-2");
+    assert_eq!(bad["failing"], true);
+    assert_eq!(bad["failing_streak"], 2);
+    assert_eq!(bad["last_failure"]["exit_code"], 3);
+    let latest = b.json(&["show", "--json"]);
+    assert_eq!(bad["last_failure"]["run_id"], latest["run_id"]);
+
+    assert_eq!(b.read(&["health", "--check"]).0, 1);
+    assert_eq!(b.read(&["health", "--check", "--hosts", "WEB-1"]).0, 0);
+    let (code, _, err) = b.read(&["health", "--check", "--hosts", "wbe-1"]);
+    assert_eq!(code, 64);
+    assert!(err.contains("no host matches: wbe-1"), "{err}");
 }

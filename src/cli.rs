@@ -30,6 +30,8 @@ pub enum Cmd {
     Status(StatusArgs),
     /// Show one past run: each host's result and saved output
     Show(ShowArgs),
+    /// Show how each host has been doing over recent runs, the failing ones first
+    Health(HealthArgs),
 }
 
 const INSPECT_HELP: &str = "\
@@ -75,6 +77,38 @@ pub struct ShowArgs {
     pub full: bool,
 
     /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+const HEALTH_HELP: &str = "\
+Reads the run records only: Rex is not called and nothing is written.
+
+EXIT CODES:
+  0    printed
+  1    with --check: a host is failing, or there are no results to judge by
+  64   usage error, or a selector that matches no host
+  70   the records could not be read
+
+ENVIRONMENT:
+  REX_FLEET_DIR     state directory (default: $XDG_STATE_HOME/rex-fleet or ~/.local/state/rex-fleet)";
+
+#[derive(Args, Debug)]
+#[command(after_help = HEALTH_HELP)]
+pub struct HealthArgs {
+    /// How far back to look
+    #[arg(long, default_value = "7d", value_parser = parse_window, value_name = "DURATION")]
+    pub since: Duration,
+
+    /// Only these hosts: comma-separated labels or globs, matched against recorded hosts
+    #[arg(long, value_name = "SELECTORS")]
+    pub hosts: Option<String>,
+
+    /// Exit 1 when a host's newest result is not ok, or when there are no results
+    #[arg(long)]
+    pub check: bool,
+
+    /// Print one JSON document instead of a table
     #[arg(long)]
     pub json: bool,
 }
@@ -143,16 +177,32 @@ pub struct RunArgs {
     pub command: Vec<String>,
 }
 
-const MAX_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_DURATION: Duration = DAY.saturating_mul(7);
+const MAX_WINDOW: Duration = DAY.saturating_mul(365);
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
-    let d = humantime::parse_duration(s).map_err(|e| e.to_string())?;
-    if d.is_zero() {
-        return Err("must be more than zero".into());
-    }
+    let d = parse_nonzero(s)?;
     // Later arithmetic adds a few seconds of slack; an unbounded value would overflow it.
     if d > MAX_DURATION {
         return Err("must be at most 7 days".into());
+    }
+    Ok(d)
+}
+
+/// How far back to read records, which can be longer than anything fleet waits for.
+fn parse_window(s: &str) -> Result<Duration, String> {
+    let d = parse_nonzero(s)?;
+    if d > MAX_WINDOW {
+        return Err("must be at most 365 days".into());
+    }
+    Ok(d)
+}
+
+fn parse_nonzero(s: &str) -> Result<Duration, String> {
+    let d = humantime::parse_duration(s).map_err(|e| e.to_string())?;
+    if d.is_zero() {
+        return Err("must be more than zero".into());
     }
     Ok(d)
 }
@@ -190,6 +240,9 @@ mod tests {
                 "{too_long}"
             );
         }
+        assert_eq!(parse_window("365d").unwrap(), MAX_WINDOW);
+        assert!(parse_window("366d").is_err());
+        assert!(parse_window("0s").is_err());
         assert_eq!(parse_bytes("1MiB").unwrap(), 1 << 20);
         assert!(parse_bytes("10").is_err());
     }
