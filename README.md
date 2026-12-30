@@ -58,6 +58,7 @@ fleet run -- uptime              # run on every host after a confirmation
 fleet run --yes --hosts 'web-*,db-1' --timeout 30s -- systemctl is-active tailscaled
 fleet run --yes --exclude 'db-*' -- uptime    # every host but these
 fleet run --yes --json -- uptime | jq .counts # one JSON document for scripts and agents
+fleet run --yes --canary 1 -- ./upgrade.sh    # one host first, the rest only if it is ok
 fleet run --yes --skip-recent 10m -- uptime   # leave out hosts that failed in the last 10 minutes
 fleet status                     # past runs, newest first
 fleet show latest --host db-1    # one run's results and saved output

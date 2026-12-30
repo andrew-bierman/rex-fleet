@@ -59,6 +59,7 @@ Four commands: `fleet run` runs something, [`fleet status` and `fleet show`](#pa
 | `--check-timeout DURATION` | `5s` | Limit for the one reachability check (`rex hosts check`). `rex` enforces it; if it does not answer, fleet gives up 5 seconds later. |
 | `--call-timeout DURATION` | `10s` | Limit for each short rex call (`new`, `capture`, `kill`). |
 | `--parallel N` | `8` | Hosts running at once (1 to 256). |
+| `--canary N` | off | Run on the first N reachable hosts on their own, and go on to the others only when all N finished `ok`. If one did not, the others are never contacted: they are `skipped` (`error_kind: canary_failed`) and the exit code is 2. The first N are in the order Rex lists the hosts, and `--dry` marks them. Unreachable and skipped hosts do not count towards N. With N or fewer reachable hosts it changes nothing. |
 | `--max-output SIZE` | `1MiB` | Most output kept per host, at least `1KiB`. The tail is kept and the record says `truncated`. |
 | `--tail LINES` | `10` | Lines of each host's output printed after the table (`0` for none). The full captured output is in the state directory. |
 | `--dry` | off | Print the plan and stop. Starts no session and writes no record. |
@@ -85,7 +86,7 @@ fleet run --yes --json -- uptime | jq -r '.hosts[] | select(.state != "ok") | .h
 
 A run prints `v` (1), `dry` (false), `run_id`, `state_dir`, `exit` (the process's own exit code), `interrupted`, `duration_ms`, `counts`, `hosts` and `kept_sessions` (`host` and `session` of each one left open). Each entry of `hosts` has the [`host_event`](DESIGN.md#records) fields plus `output`, the last `--tail` lines, and `output_omitted_lines`; `fleet show RUN --full --json` has the rest.
 
-With `--dry` it prints `v`, `dry` (true), `cmd`, `wrapped` (true when a script string became `bash -c`), `rex_version`, `timeout_ms`, `check_timeout_ms`, `parallel`, `max_output` (bytes), `keep_panes`, `secret_warnings` and `hosts`: `host`, `action` (`run`, `unreachable` or `skipped`), `error` and `error_kind`. Arguments that look like secrets are `<redacted>` in `cmd`.
+With `--dry` it prints `v`, `dry` (true), `cmd`, `wrapped` (true when a script string became `bash -c`), `rex_version`, `timeout_ms`, `check_timeout_ms`, `parallel`, `canary` (null without the flag, or when no host would be held back), `max_output` (bytes), `keep_panes`, `secret_warnings` and `hosts`: `host`, `action` (`run`, `unreachable` or `skipped`), `canary` (true when it runs first), `error` and `error_kind`. Arguments that look like secrets are `<redacted>` in `cmd`.
 
 The plan is not repeated on stderr unless it is needed: to answer the confirmation, or to see why every host was skipped. Warnings and errors still go to stderr. When fleet refuses to run, fails internally or is interrupted before the run starts, or a second signal ends it, stdout is empty, so check the exit code (64, 70 or 130) before parsing. New fields may appear without a change of `v`. Text is not cleaned for a terminal.
 
@@ -159,6 +160,6 @@ There is no config file. Environment variables:
 | --- | --- | --- |
 | `FLEET_REX_BIN` | `rex` | The rex binary to call. The tests point it at a shim. |
 | `REX_FLEET_DIR` | `~/.local/state/rex-fleet/` | State directory for run records and captured output. |
-| `FLEET_SESSION_LABEL` | `fleet-<random>-<n>`, one per host | Label given to the sessions fleet creates: a letter or digit, then letters, digits, `.`, `_` or `-`, at most 63 in all. Anything else is refused (exit 64). With an override, fleet cannot tell its own sessions from others by label, so after a `rex new` that did not return cleanly it prints a warning instead of killing a leftover session. |
+| `FLEET_SESSION_LABEL` | `fleet-<random>-<n>`, one per host (`fleet-<random>-canary-<n>` for a canary) | Label given to the sessions fleet creates: a letter or digit, then letters, digits, `.`, `_` or `-`, at most 63 in all. Anything else is refused (exit 64). With an override, fleet cannot tell its own sessions from others by label, so after a `rex new` that did not return cleanly it prints a warning instead of killing a leftover session. |
 
 Each real run appends JSON lines to `$REX_FLEET_DIR/runs/YYYY-MM-DD.jsonl` and saves each host's output under `$REX_FLEET_DIR/out/<run_id>/`. Directories are mode 0700 and files 0600; `runs/`, `out/` and a day file left looser by a restore or copy are tightened the next time they are used. The mode of the state directory itself is left as found. A dry run writes nothing. Fields and the mapping to [rex-ledger](https://github.com/andrew-bierman/rex-ledger) records are in [DESIGN.md](DESIGN.md#records).

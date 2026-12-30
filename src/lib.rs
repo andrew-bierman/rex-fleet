@@ -1,5 +1,6 @@
 //! rex-fleet: run one command on many Rex hosts and report what happened on each.
 
+pub mod canary;
 pub mod classify;
 pub mod cli;
 pub mod exec;
