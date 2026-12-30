@@ -93,29 +93,52 @@ fn trim_alternates(sel: &str) -> String {
     out
 }
 
+fn is_literal_selector(sel: &str) -> bool {
+    sel.is_ascii()
+        && !sel
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\'))
+}
+
 /// Hosts matching any selector (labels or globs, ignoring case as Rex does for labels),
 /// in the order Rex listed them. A selector that matches nothing is an error.
 pub fn select(all: &[HostEntry], selectors: &[String]) -> Result<Vec<HostEntry>> {
     let mut matched = vec![false; all.len()];
+    let mut matched_count = 0usize;
     let mut unmatched = Vec::new();
     for sel in selectors {
-        let glob = GlobBuilder::new(sel)
-            .case_insensitive(true)
-            .literal_separator(false)
-            // `web{,-1}` means `web` and `web-1`, as in a shell.
-            .empty_alternates(true)
-            .build()
-            .map_err(|e| {
-                anyhow::anyhow!(crate::sanitize::clean_line(&format!(
-                    "bad host selector {sel}: {e}"
-                )))
-            })?
-            .compile_matcher();
         let mut any = false;
-        for (i, h) in all.iter().enumerate() {
-            if glob.is_match(&h.label) {
-                matched[i] = true;
-                any = true;
+        if is_literal_selector(sel) {
+            for (i, h) in all.iter().enumerate() {
+                if h.label.eq_ignore_ascii_case(sel) {
+                    if !matched[i] {
+                        matched[i] = true;
+                        matched_count += 1;
+                    }
+                    any = true;
+                }
+            }
+        } else {
+            let glob = GlobBuilder::new(sel)
+                .case_insensitive(true)
+                .literal_separator(false)
+                // `web{,-1}` means `web` and `web-1`, as in a shell.
+                .empty_alternates(true)
+                .build()
+                .map_err(|e| {
+                    anyhow::anyhow!(crate::sanitize::clean_line(&format!(
+                        "bad host selector {sel}: {e}"
+                    )))
+                })?
+                .compile_matcher();
+            for (i, h) in all.iter().enumerate() {
+                if glob.is_match(&h.label) {
+                    if !matched[i] {
+                        matched[i] = true;
+                        matched_count += 1;
+                    }
+                    any = true;
+                }
             }
         }
         if !any {
@@ -125,12 +148,13 @@ pub fn select(all: &[HostEntry], selectors: &[String]) -> Result<Vec<HostEntry>>
     if !unmatched.is_empty() {
         bail!("no host matches: {}", unmatched.join(", "));
     }
-    Ok(all
-        .iter()
-        .zip(matched)
-        .filter(|(_, m)| *m)
-        .map(|(h, _)| h.clone())
-        .collect())
+    let mut out = Vec::with_capacity(matched_count);
+    for (h, m) in all.iter().zip(matched) {
+        if m {
+            out.push(h.clone());
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,7 +179,7 @@ pub fn parse_hosts_check(json: &str) -> Result<Vec<(String, Reach)>> {
         },
         _ => bail!("rex hosts check --json is neither an object nor an array"),
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         // An empty label is no identity (Rex's `home` row has one), and `hosts list`
         // wraps the row as `{"host": {"label": ...}}`, so read that shape here too.
@@ -186,22 +210,22 @@ fn reach_of(row: &Value) -> Reach {
         .find(|s| !s.trim().is_empty())
         .unwrap_or("");
     let given = |k: &str| row.get(k).filter(|v| !v.is_null());
-    let statuses: Vec<&Value> = ["status", "state"].into_iter().filter_map(given).collect();
+    let statuses = [given("status"), given("state")];
+    let has_status = statuses[0].is_some() || statuses[1].is_some();
     let flag = row.get("reachable").and_then(Value::as_bool);
     // A status of the wrong type says something fleet cannot read. It is not a missing status.
-    let readable = statuses.iter().all(|v| v.is_string());
+    let readable = statuses.iter().flatten().all(|v| v.is_string());
     let says_reachable = |v: &Value| {
         v.as_str()
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("reachable"))
     };
-    let all_reachable = statuses.iter().all(|v| says_reachable(v));
-    if readable && all_reachable && flag != Some(false) && (!statuses.is_empty() || flag.is_some())
-    {
+    let all_reachable = statuses.iter().flatten().all(|v| says_reachable(v));
+    if readable && all_reachable && flag != Some(false) && (has_status || flag.is_some()) {
         return Reach::Reachable;
     }
     let status = if !readable {
         "unreadable status"
-    } else if statuses.iter().any(|v| says_reachable(v)) {
+    } else if statuses.iter().flatten().any(|v| says_reachable(v)) {
         if all_reachable {
             "conflicting status (reachable, but reachable=false)"
         } else {
@@ -210,6 +234,7 @@ fn reach_of(row: &Value) -> Reach {
     } else {
         statuses
             .iter()
+            .flatten()
             .filter_map(|v| v.as_str())
             .find(|s| !s.trim().is_empty())
             .unwrap_or("unknown status")

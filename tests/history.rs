@@ -246,3 +246,30 @@ fn a_record_cannot_make_show_read_another_file() {
     assert_eq!(doc["results"][0]["output"], Value::Null);
     assert!(doc["results"][0]["output_error"].is_string());
 }
+
+#[test]
+fn show_tail_slices_crlf_and_unterminated_ansi_output_cleanly() {
+    let b = Bench::new("tail-edge", &["web-1"]);
+    b.hook(
+        "capture.web-1",
+        "printf 'early \\033]0;unterminated\\r\\nmid\\r\\nlast \\033[32mok\\033[0m\\r\\n'\n",
+    );
+    assert_eq!(b.run(&["--", "uptime"]), 0);
+
+    let (code, out, err) = b.read(&["show", "--tail", "2"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("... 1 earlier lines in out/"), "{out}");
+    assert!(!out.contains("early"), "{out}");
+    assert!(
+        out.contains("mid\\x0d") && out.contains("last ok\\x0d"),
+        "{out}"
+    );
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+
+    let doc = b.json(&["show", "--json", "--tail", "2"]);
+    assert_eq!(doc["results"][0]["output_omitted_lines"], 1);
+    assert_eq!(
+        doc["results"][0]["output"],
+        "mid\nlast \u{1b}[32mok\u{1b}[0m\n"
+    );
+}

@@ -47,12 +47,47 @@ pub fn err(text: &str) {
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
+#[inline]
+fn is_clean_line_char(c: char) -> bool {
+    let code = c as u32;
+    if code < 0x20 || (0x7f..=0x9f).contains(&code) {
+        return false;
+    }
+    !matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+fn is_clean_line(s: &str) -> bool {
+    if s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return true;
+    }
+    s.chars().all(is_clean_line_char)
+}
+
 /// The command as one line that bash reads back as exactly `argv`. An argument with control
 /// or invisible characters is written as `$'...'`, so nothing that will run is hidden.
 pub fn shell_line(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| {
-            if clean_line(arg) == *arg
+            if is_clean_line(arg)
                 && let Ok(quoted) = shlex::try_quote(arg)
             {
                 quoted.into_owned()
@@ -65,10 +100,9 @@ pub fn shell_line(argv: &[String]) -> String {
 }
 
 fn ansi_c_quote(arg: &str) -> String {
-    let mut out = String::from("$'");
+    let mut out = String::with_capacity(arg.len() + 3);
+    out.push_str("$'");
     for c in arg.chars() {
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
         match c {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
@@ -77,8 +111,9 @@ fn ansi_c_quote(arg: &str) -> String {
                 out.push(c);
             }
             // Bytes, not `\u`: that depends on the locale, and bash 3.2 does not know it.
-            _ if clean_line(s) != *s => {
-                for b in s.bytes() {
+            _ if !is_clean_line_char(c) => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
                     let _ = write!(out, "\\x{b:02x}");
                 }
             }
@@ -87,6 +122,32 @@ fn ansi_c_quote(arg: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// Return the tail slice covering at most the last `max_lines` lines of `text`, along with
+/// the number of earlier lines omitted. Scans backwards over UTF-8 bytes without allocating
+/// a `Vec` of every line, matching `str::lines()` line counts exactly.
+pub fn tail_slice(text: &str, max_lines: usize) -> (&str, usize) {
+    if text.is_empty() {
+        return ("", 0);
+    }
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let bytes = body.as_bytes();
+    if max_lines == 0 {
+        let total = 1 + bytes.iter().filter(|&&b| b == b'\n').count();
+        return ("", total);
+    }
+    let mut seen = 0usize;
+    for i in (0..bytes.len()).rev() {
+        if bytes[i] == b'\n' {
+            seen += 1;
+            if seen == max_lines {
+                let earlier = 1 + bytes[..i].iter().filter(|&&b| b == b'\n').count();
+                return (&text[i + 1..], earlier);
+            }
+        }
+    }
+    (text, 0)
 }
 
 fn host_lines(hosts: &[Planned]) -> String {
@@ -197,10 +258,16 @@ pub fn results_table(results: &[HostResult]) -> Table {
         };
         let mut note = r.error.clone().unwrap_or_default();
         if let Some(k) = &r.kill_error {
-            note = format!("{note} [kill failed: {k}]");
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            let _ = write!(note, "[kill failed: {k}]");
         }
         if r.scrollback_possibly_dropped {
-            note = format!("{note} [scrollback may have dropped early lines]");
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str("[scrollback may have dropped early lines]");
         }
         table.add_row(vec![
             Cell::new(clean_line(&r.host)),
@@ -282,9 +349,9 @@ pub fn render_summary(
     ));
     if tail_lines > 0 {
         for r in results.iter().filter(|r| r.preview.is_some()) {
-            let text = clean_text(r.preview.as_deref().unwrap_or(""));
-            let lines: Vec<&str> = text.lines().collect();
-            let from = lines.len().saturating_sub(tail_lines);
+            let raw = r.preview.as_deref().unwrap_or("");
+            let (slice, from) = tail_slice(raw, tail_lines);
+            let text = clean_text(slice);
             let _ = writeln!(out, "\n{}", output_heading(r));
             if from > 0 {
                 let _ = writeln!(
@@ -295,7 +362,7 @@ pub fn render_summary(
                         .map_or("were not saved".into(), |f| format!("in {}", clean_line(f)))
                 );
             }
-            for l in &lines[from..] {
+            for l in text.lines() {
                 let _ = writeln!(out, "{}", truncate_chars(l, 300));
             }
         }
@@ -388,5 +455,44 @@ mod tests {
         let counts = Counts::of(std::slice::from_ref(&r));
         let text = render_summary(&[r], &counts, &PathBuf::from("/s"), "RUN", 0);
         assert!(text.contains("..."));
+    }
+
+    #[test]
+    fn tail_slice_matches_lines_across_edge_cases() {
+        for sample in [
+            "",
+            "\n",
+            "\r\n",
+            "one",
+            "one\n",
+            "a\nb\nc",
+            "a\nb\nc\n",
+            "a\r\nb\r\nc\r\n",
+            "a\nb\n\n",
+            "a\x1b]0;unterminated\nb\nc\n",
+        ] {
+            let expected_all: Vec<&str> = sample.lines().collect();
+            for n in [0, 1, 2, 3, 10] {
+                let (slice, omitted) = tail_slice(sample, n);
+                let expected_from = expected_all.len().saturating_sub(n);
+                assert_eq!(omitted, expected_from, "sample={sample:?} n={n}");
+                let got_lines: Vec<&str> = slice.lines().collect();
+                assert_eq!(
+                    got_lines,
+                    &expected_all[expected_from..],
+                    "sample={sample:?} n={n}"
+                );
+                // Escaped output after slicing must match slicing after escaping.
+                let cleaned_full = clean_text(sample);
+                let cleaned_full_lines: Vec<&str> = cleaned_full.lines().collect();
+                let cleaned_tail = clean_text(slice);
+                let cleaned_tail_lines: Vec<&str> = cleaned_tail.lines().collect();
+                assert_eq!(
+                    cleaned_tail_lines,
+                    &cleaned_full_lines[expected_from..],
+                    "clean_text parity sample={sample:?} n={n}"
+                );
+            }
+        }
     }
 }
