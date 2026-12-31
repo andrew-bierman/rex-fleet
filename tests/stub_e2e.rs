@@ -4,6 +4,7 @@
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -61,6 +62,17 @@ impl Bench {
             .env("REX_FLEET_DIR", self.state())
             .env("HOME", &self.dir)
             .env_remove("FLEET_SESSION_LABEL");
+        // SAFETY: the child only resets SIGHUP to its default disposition before exec,
+        // so a test runner that ignores SIGHUP (nohup, detached SSH) still lets fleet
+        // observe it as an interrupt signal.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::signal(libc::SIGHUP, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         cmd
     }
 
